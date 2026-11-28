@@ -1,8 +1,8 @@
 import logging
-from typing import TYPE_CHECKING, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING
 
 import torch
-import torch.nn as nn
+from torch import nn
 from transformers import AutoConfig, AutoModel, PreTrainedModel
 
 from gliznet.model.aggregator import LabelAggregator
@@ -103,11 +103,11 @@ class GliZNetForSequenceClassification(GliZNetPreTrainedModel):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         lmask: torch.Tensor,
-        labels: Optional[torch.Tensor] = None,
+        labels: torch.Tensor | None = None,
         return_stats: bool = False,
         return_dict: bool = True,
         **_,
-    ) -> Union[Tuple, GliZNetOutput]:
+    ) -> tuple | GliZNetOutput:
         """Forward pass.
 
         Args:
@@ -177,7 +177,7 @@ class GliZNetForSequenceClassification(GliZNetPreTrainedModel):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         lmask: torch.Tensor,
-    ) -> List[List[float]]:
+    ) -> list[list[float]]:
         """Run inference and return sigmoid scores grouped by batch item.
 
         Args:
@@ -196,7 +196,7 @@ class GliZNetForSequenceClassification(GliZNetPreTrainedModel):
             return_stats=True,
         )
         batch_size = input_ids.shape[0]
-        results: List[List[float]] = [[] for _ in range(batch_size)]
+        results: list[list[float]] = [[] for _ in range(batch_size)]
 
         if out.logits is None or out.logits.numel() == 0:
             return results

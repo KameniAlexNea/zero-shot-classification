@@ -2,17 +2,16 @@
 Pytest tests for gliznet model: forward pass and GliZNetLoss.
 """
 
-import pytest
 from collections import namedtuple
 
+import pytest
 import torch
-import torch.nn as nn
+from torch import nn
 from transformers import AutoModel, BertConfig
 
 from gliznet.model import GliZNetConfig, GliZNetForSequenceClassification
 from gliznet.model.aggregator import LabelAggregator
 from gliznet.model.losses import GliZNetLoss
-
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Shared fixtures
@@ -73,14 +72,14 @@ LAB_TOKEN_ID = 1013
 
 def _tiny_backbone_cfg(**overrides) -> BertConfig:
     """Tiny BertConfig — no network I/O, near-instant model allocation."""
-    defaults = dict(
-        hidden_size=HIDDEN,
-        num_hidden_layers=1,
-        num_attention_heads=1,
-        intermediate_size=32,
-        vocab_size=30522,
-        max_position_embeddings=128,
-    )
+    defaults = {
+        "hidden_size": HIDDEN,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 1,
+        "intermediate_size": 32,
+        "vocab_size": 30522,
+        "max_position_embeddings": 128,
+    }
     defaults.update(overrides)
     return BertConfig(**defaults)
 

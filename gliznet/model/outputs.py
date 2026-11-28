@@ -1,5 +1,4 @@
 from dataclasses import dataclass
-from typing import Optional
 
 import torch
 from transformers.modeling_outputs import ModelOutput
@@ -19,11 +18,11 @@ class GliZNetOutput(ModelOutput):
                          One row per label span; NOT the CLS token.
     """
 
-    loss: Optional[torch.FloatTensor] = None
-    logits: Optional[torch.Tensor] = None
-    batch_indices: Optional[torch.Tensor] = None
-    label_ids: Optional[torch.Tensor] = None
-    label_embeddings: Optional[torch.Tensor] = None
-    text_embeddings: Optional[torch.Tensor] = (
+    loss: torch.FloatTensor | None = None
+    logits: torch.Tensor | None = None
+    batch_indices: torch.Tensor | None = None
+    label_ids: torch.Tensor | None = None
+    label_embeddings: torch.Tensor | None = None
+    text_embeddings: torch.Tensor | None = (
         None  # label-specific attended text (one row per label span)
     )

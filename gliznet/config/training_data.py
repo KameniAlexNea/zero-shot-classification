@@ -9,7 +9,8 @@ Add or remove entries from ``additional_datasets`` to control which
 supplementary datasets are mixed in during training.
 """
 
-from typing import Any, Callable, Dict, Optional
+from collections.abc import Callable
+from typing import Any
 
 import datasets
 
@@ -69,7 +70,7 @@ def create_mcq_mapper(
 ) -> Callable:
     """Create a mapper function for multiple-choice question datasets."""
 
-    def mapper(x: Dict[str, Any]) -> Dict[str, Any]:
+    def mapper(x: dict[str, Any]) -> dict[str, Any]:
         choices = x[choices_column]
         text = ensure_string(x[text_column])
 
@@ -96,10 +97,10 @@ def create_mcq_mapper(
 
 def load_dataset_with_validation(
     ds_name: str,
-    name: Optional[str] = None,
+    name: str | None = None,
     split: str = "train",
-    mapper_func: Optional[Callable] = None,
-    max_size: Optional[int] = None,
+    mapper_func: Callable | None = None,
+    max_size: int | None = None,
     seed: int = 42,
 ) -> datasets.Dataset:
     """Load a HuggingFace dataset, apply an optional mapper, and validate."""
@@ -111,12 +112,12 @@ def load_dataset_with_validation(
             ds = ds.map(mapper_func)
         ds = ds.select_columns(selected_columns)
         return validate_and_filter_dataset(ds)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - dataset loading raises many unrelated errors
         print(f"Error loading dataset {ds_name}: {e}")
         return datasets.Dataset.from_list([])
 
 
-def load_allenai_ai2_arc_easy(max_size: Optional[int] = None, seed: int = 42):
+def load_allenai_ai2_arc_easy(max_size: int | None = None, seed: int = 42):
     """Load ARC-Easy dataset."""
     mapper = create_mcq_mapper("question")
     return load_dataset_with_validation(
@@ -124,7 +125,7 @@ def load_allenai_ai2_arc_easy(max_size: Optional[int] = None, seed: int = 42):
     )
 
 
-def load_allenai_ai2_arc_challenge(max_size: Optional[int] = None, seed: int = 42):
+def load_allenai_ai2_arc_challenge(max_size: int | None = None, seed: int = 42):
     """Load ARC-Challenge dataset."""
     mapper = create_mcq_mapper("question")
     return load_dataset_with_validation(
@@ -136,7 +137,7 @@ def load_allenai_ai2_arc_challenge(max_size: Optional[int] = None, seed: int = 4
     )
 
 
-def load_allenai_openbookqa(max_size: Optional[int] = None, seed: int = 42):
+def load_allenai_openbookqa(max_size: int | None = None, seed: int = 42):
     """Load OpenBookQA dataset."""
     mapper = create_mcq_mapper("question_stem")
     return load_dataset_with_validation(
@@ -148,7 +149,7 @@ def load_allenai_openbookqa(max_size: Optional[int] = None, seed: int = 42):
     )
 
 
-def load_tau_commonsense_qa(max_size: Optional[int] = None, seed: int = 42):
+def load_tau_commonsense_qa(max_size: int | None = None, seed: int = 42):
     """Load CommonsenseQA dataset."""
     mapper = create_mcq_mapper("question")
     return load_dataset_with_validation(
@@ -156,10 +157,10 @@ def load_tau_commonsense_qa(max_size: Optional[int] = None, seed: int = 42):
     )
 
 
-def load_Salesforce_cos_e(max_size: Optional[int] = None, seed: int = 42):
+def load_Salesforce_cos_e(max_size: int | None = None, seed: int = 42):
     """Load CoS-E dataset."""
 
-    def mapper(x: Dict[str, Any]) -> Dict[str, Any]:
+    def mapper(x: dict[str, Any]) -> dict[str, Any]:
         text = ensure_string(x["question"])
         choices = x["choices"]
         ltext = [ensure_string(choice) for choice in choices]
@@ -179,7 +180,7 @@ def load_Salesforce_cos_e(max_size: Optional[int] = None, seed: int = 42):
 def _make_true_all_labels_mapper() -> Callable:
     """Shared mapper for datasets with true_labels / all_labels columns."""
 
-    def mapper(x: Dict[str, Any]) -> Dict[str, Any]:
+    def mapper(x: dict[str, Any]) -> dict[str, Any]:
         ltext = [ensure_string(lab) for lab in x["all_labels"]]
         true_set = set(x["true_labels"])
         lint = [int(lab in true_set) for lab in x["all_labels"]]
@@ -193,8 +194,8 @@ def _make_true_all_labels_mapper() -> Callable:
 
 
 def _make_bigbench_mapper(
-    strip_prefix: Optional[str] = None,
-    strip_suffix: Optional[str] = None,
+    strip_prefix: str | None = None,
+    strip_suffix: str | None = None,
 ) -> Callable:
     """Shared mapper for tasksource/bigbench subsets.
 
@@ -203,7 +204,7 @@ def _make_bigbench_mapper(
         strip_suffix: If provided, strip this trailing prompt from the inputs field.
     """
 
-    def mapper(x: Dict[str, Any]) -> Dict[str, Any]:
+    def mapper(x: dict[str, Any]) -> dict[str, Any]:
         text = x["inputs"]
         if strip_prefix and isinstance(text, str) and text.startswith(strip_prefix):
             text = text[len(strip_prefix) :]
@@ -225,7 +226,7 @@ _ABSTRACT_NARRATIVE_SUFFIX = (
 
 
 def load_bigbench_abstract_narrative_understanding(
-    max_size: Optional[int] = None, seed: int = 42
+    max_size: int | None = None, seed: int = 42
 ):
     """Load BIG-Bench abstract_narrative_understanding (proverb matching)."""
     return load_dataset_with_validation(
@@ -243,7 +244,7 @@ def load_bigbench_abstract_narrative_understanding(
 _ELEMENTARY_MATH_SUFFIX = "\nA:"
 
 
-def load_bigbench_elementary_math_qa(max_size: Optional[int] = None, seed: int = 42):
+def load_bigbench_elementary_math_qa(max_size: int | None = None, seed: int = 42):
     """Load BIG-Bench elementary_math_qa."""
     return load_dataset_with_validation(
         "tasksource/bigbench",
@@ -261,7 +262,7 @@ _CONTEXTUAL_PARAMETRIC_SUFFIX = "\nAnswer:"
 
 
 def load_bigbench_contextual_parametric_knowledge_conflicts(
-    max_size: Optional[int] = None, seed: int = 42
+    max_size: int | None = None, seed: int = 42
 ):
     """Load BIG-Bench contextual_parametric_knowledge_conflicts."""
     return load_dataset_with_validation(
@@ -281,7 +282,7 @@ _FORMAL_FALLACIES_SUFFIX = "\nIs the argument, given the explicitly stated premi
 
 
 def load_bigbench_formal_fallacies_syllogisms_negation(
-    max_size: Optional[int] = None, seed: int = 42
+    max_size: int | None = None, seed: int = 42
 ):
     """Load BIG-Bench formal_fallacies_syllogisms_negation."""
     return load_dataset_with_validation(
@@ -305,7 +306,7 @@ _VITAMINC_PREFIX = (
 
 
 def load_bigbench_vitaminc_fact_verification(
-    max_size: Optional[int] = None, seed: int = 42
+    max_size: int | None = None, seed: int = 42
 ):
     """Load BIG-Bench vitaminc_fact_verification."""
     return load_dataset_with_validation(
@@ -317,10 +318,10 @@ def load_bigbench_vitaminc_fact_verification(
     )
 
 
-def load_allenai_art(max_size: Optional[int] = None, seed: int = 42):
+def load_allenai_art(max_size: int | None = None, seed: int = 42):
     """Load AllenAI ART (Abductive Reasoning in narrative Text)."""
 
-    def mapper(x: Dict[str, Any]) -> Dict[str, Any]:
+    def mapper(x: dict[str, Any]) -> dict[str, Any]:
         text = (
             ensure_string(x["observation_1"]) + " " + ensure_string(x["observation_2"])
         )
@@ -334,11 +335,11 @@ def load_allenai_art(max_size: Optional[int] = None, seed: int = 42):
 
 
 def load_jvonrad_multilingual_mcq_consistency(
-    max_size: Optional[int] = None, seed: int = 42
+    max_size: int | None = None, seed: int = 42
 ):
     """Load jvonrad/multilingual-mcq-consistency, English only."""
 
-    def mapper(x: Dict[str, Any]) -> Dict[str, Any]:
+    def mapper(x: dict[str, Any]) -> dict[str, Any]:
         en = (x.get("langs") or {}).get("en")
         if not en:
             return {"text": "", LabelName.ltext: [], LabelName.lint: []}
@@ -358,14 +359,14 @@ def load_jvonrad_multilingual_mcq_consistency(
     )
 
 
-def load_openlifescienceai_medmcqa(max_size: Optional[int] = None, seed: int = 42):
+def load_openlifescienceai_medmcqa(max_size: int | None = None, seed: int = 42):
     """Load openlifescienceai/medmcqa — medical multiple-choice QA.
 
     Each sample has four options (opa‥opd); ``cop`` is the 0-based index of the
     correct option (0=a, 1=b, 2=c, 3=d).
     """
 
-    def mapper(x: Dict[str, Any]) -> Dict[str, Any]:
+    def mapper(x: dict[str, Any]) -> dict[str, Any]:
         ltext = [
             ensure_string(x["opa"]),
             ensure_string(x["opb"]),
@@ -389,7 +390,7 @@ def load_openlifescienceai_medmcqa(max_size: Optional[int] = None, seed: int = 4
     )
 
 
-def load_yusuke1997_mcsqa(max_size: Optional[int] = None, seed: int = 42):
+def load_yusuke1997_mcsqa(max_size: int | None = None, seed: int = 42):
     """Load yusuke1997/mCSQA (English subset) — commonsense QA with 5 choices."""
     mapper = create_mcq_mapper("question")
     return load_dataset_with_validation(

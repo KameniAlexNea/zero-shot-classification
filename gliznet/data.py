@@ -7,7 +7,6 @@ compared to the original HuggingFace datasets approach.
 
 import os
 import random
-from typing import Dict, List, Optional
 
 import datasets
 import torch
@@ -20,7 +19,7 @@ from .training_config import LabelName
 
 def load_dataset(
     path: str,
-    name: str = None,
+    name: str | None = None,
     split: str = "train",
     text_column: str = "text",
     positive_column: str = "labels",
@@ -87,8 +86,8 @@ def add_tokenized_function(
     max_labels=50,
     shuffle_labels: bool = True,
     as_transform: bool = True,
-    augmentation_pipeline: Optional[AugmentationPipeline] = None,
-    label_augmentation_pipeline: Optional[LabelAugmentationPipeline] = None,
+    augmentation_pipeline: AugmentationPipeline | None = None,
+    label_augmentation_pipeline: LabelAugmentationPipeline | None = None,
 ) -> datasets.Dataset:
     """Tokenize the HuggingFace dataset using the GliZNETTokenizer.
 
@@ -167,7 +166,7 @@ def add_tokenized_function(
     )
 
 
-def collate_fn(batch: List[Dict[str, torch.Tensor]]) -> Dict[str, torch.Tensor]:
+def collate_fn(batch: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
     """Collate function for batching samples.
 
     Args:

@@ -1,5 +1,4 @@
 import functools
-from typing import Dict, List, Tuple, Union
 
 import torch
 from transformers import AutoTokenizer, BertTokenizer
@@ -55,7 +54,7 @@ class GliZNETTokenizer:
 
         # Create cached label tokenization
         @functools.lru_cache(maxsize=10000)
-        def _tokenize_label_cached(label: str) -> Tuple[int, ...]:
+        def _tokenize_label_cached(label: str) -> tuple[int, ...]:
             return tuple(
                 self.tokenizer.encode(
                     label,
@@ -75,8 +74,8 @@ class GliZNETTokenizer:
         return self.tokenizer.model_max_length or 1_000_000
 
     def _build_sequence(
-        self, text: str, labels: List[str]
-    ) -> Tuple[List[int], List[int]]:
+        self, text: str, labels: list[str]
+    ) -> tuple[list[int], list[int]]:
         """Build sequence: [CLS] text [SEP] label1 [LAB] label2 [LAB] ..."""
         # Tokenize text (no special tokens, no truncation warnings)
         text_ids = self.tokenizer.encode(
@@ -150,12 +149,12 @@ class GliZNETTokenizer:
 
     def tokenize(
         self,
-        texts: Union[str, List[str]],
-        text_labels: Union[List[str], List[List[str]]],
+        texts: str | list[str],
+        text_labels: list[str] | list[list[str]],
         return_tensors: str = "pt",
-    ) -> Dict[str, torch.Tensor]:
+    ) -> dict[str, torch.Tensor]:
         if isinstance(texts, str) and not isinstance(text_labels[0], str):
-            raise ValueError(
+            raise TypeError(
                 "If 'texts' is a string, 'text_labels' must be a list of strings."
             )
         is_unique = False
@@ -171,9 +170,9 @@ class GliZNETTokenizer:
 
     def __call__(
         self,
-        examples: List[Tuple[str, List[str]]],
+        examples: list[tuple[str, list[str]]],
         return_tensors: str = "pt",
-    ) -> Dict[str, torch.Tensor]:
+    ) -> dict[str, torch.Tensor]:
         """Tokenize batch of (text, labels) tuples.
 
         Args:
@@ -248,7 +247,7 @@ class GliZNETTokenizer:
             repo_id, private=private, commit_message=commit_message, **kwargs
         )
 
-    def decode(self, token_ids: List[int], **kwargs) -> str:
+    def decode(self, token_ids: list[int], **kwargs) -> str:
         """Decode token IDs to text."""
         return self.tokenizer.decode(token_ids, **kwargs)
 

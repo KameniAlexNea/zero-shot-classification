@@ -1,5 +1,4 @@
 from dataclasses import dataclass, field
-from typing import List
 
 
 @dataclass
@@ -62,7 +61,7 @@ class ModelArgs:
         },
     )
 
-    losses: List[str] = field(
+    losses: list[str] = field(
         default_factory=lambda: ["softmax", "repulsion", "focal"],
         metadata={
             "help": "Active loss modules. Any subset of: softmax, repulsion, focal"

@@ -1,9 +1,8 @@
 import logging
-from typing import Dict
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from gliznet.model.config import GliZNetConfig
 
@@ -271,7 +270,7 @@ class AlignmentLoss(nn.Module):
         return (loss * weights).mean()
 
 
-LOSS_REGISTRY: Dict[str, type] = {
+LOSS_REGISTRY: dict[str, type] = {
     "softmax": SoftmaxLoss,
     "repulsion": RepulsionLoss,
     "focal": FocalLoss,
@@ -291,7 +290,7 @@ class GliZNetLoss(nn.Module):
     def __init__(
         self,
         losses: nn.ModuleDict,
-        weights: Dict[str, float],
+        weights: dict[str, float],
         max_labels: int = 20,
     ):
         super().__init__()
@@ -307,7 +306,7 @@ class GliZNetLoss(nn.Module):
             "focal": config.focal_loss_weight,
             "alignment": config.alignment_loss_weight,
         }
-        modules: Dict[str, nn.Module] = {}
+        modules: dict[str, nn.Module] = {}
         for name in config.losses:
             if name not in LOSS_REGISTRY:
                 raise ValueError(
@@ -325,8 +324,8 @@ class GliZNetLoss(nn.Module):
         label_ids: torch.Tensor,
         label_embeddings: torch.Tensor,
         text_embeddings: torch.Tensor = None,
-    ) -> Dict[str, torch.Tensor]:
-        result: Dict[str, torch.Tensor] = {}
+    ) -> dict[str, torch.Tensor]:
+        result: dict[str, torch.Tensor] = {}
 
         if logits.numel() == 0:
             zero = logits.new_zeros(1, requires_grad=True).squeeze()

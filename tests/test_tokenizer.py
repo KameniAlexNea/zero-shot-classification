@@ -223,7 +223,7 @@ def test_lmask_labels_are_1indexed(struct_tok):
     labels = ["alpha", "beta", "gamma"]
     result = struct_tok.tokenize("some text", labels)
     lmask = result["lmask"].tolist()
-    label_vals = sorted(set(v for v in lmask if v > 0))
+    label_vals = sorted({v for v in lmask if v > 0})
     assert label_vals == list(range(1, len(labels) + 1))
 
 
@@ -255,7 +255,7 @@ def test_lmask_unique_label_count_matches_n_labels(struct_tok):
     for n in [1, 2, 4]:
         labels = [f"l{i}" for i in range(n)]
         result = struct_tok.tokenize("text", labels)
-        unique_labels = set(v for v in result["lmask"].tolist() if v > 0)
+        unique_labels = {v for v in result["lmask"].tolist() if v > 0}
         assert len(unique_labels) == n
 
 

@@ -1,5 +1,3 @@
-from typing import Optional
-
 from transformers import AutoConfig, PretrainedConfig
 
 
@@ -25,9 +23,9 @@ class GliZNetConfig(PretrainedConfig):
     def __init__(
         self,
         backbone_model: str = "answerdotai/ModernBERT-base",
-        backbone_config: Optional[PretrainedConfig] = None,
+        backbone_config: PretrainedConfig | None = None,
         dropout_rate: float = 0.1,
-        lab_token_id: Optional[int] = None,
+        lab_token_id: int | None = None,
         # Loss weights
         bce_loss_weight: float = 1.0,
         focal_loss_weight: float = 1.0,
@@ -45,7 +43,7 @@ class GliZNetConfig(PretrainedConfig):
         # Self-attention over [CLS + all labels] before cross-attention scoring
         enrich_labels: bool = False,
         # Active loss modules — any subset of LOSS_REGISTRY keys
-        losses: list = None,
+        losses: list | None = None,
         **kwargs,
     ):
         super().__init__(**kwargs)

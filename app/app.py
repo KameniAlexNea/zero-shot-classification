@@ -5,6 +5,11 @@ from pathlib import Path
 import gradio as gr
 import numpy as np
 import pandas as pd
+from gliclass import GLiClassModel
+from gliclass import ZeroShotClassificationPipeline as GLiClassPipeline
+from gliclass.model import GLiClassModelConfig
+from huggingface_hub import hf_hub_download
+from safetensors.torch import load_file
 from sklearn.metrics import (
     f1_score,
     ndcg_score,
@@ -12,13 +17,9 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
-from gliznet.predictor import ZeroShotClassificationPipeline
-from gliclass import GLiClassModel
-from gliclass import ZeroShotClassificationPipeline as GLiClassPipeline
-from gliclass.model import GLiClassModelConfig
 from transformers import AutoTokenizer
-from safetensors.torch import load_file
-from huggingface_hub import hf_hub_download
+
+from gliznet.predictor import ZeroShotClassificationPipeline
 
 GLIZNET_ID = "alexneakameni/gliznet-deberta-v3-base"
 GLIZNET_MODERN_ID = "alexneakameni/gliznet-ModernBERT-base"
@@ -33,7 +34,9 @@ gliznet_modern_pipeline = ZeroShotClassificationPipeline.from_pretrained(
 )
 
 
-def _load_gliclass(model_name: str, classification_type: str = "multi-label", device: str = "cpu") -> GLiClassPipeline:
+def _load_gliclass(
+    model_name: str, classification_type: str = "multi-label", device: str = "cpu"
+) -> GLiClassPipeline:
     """Load GLiClass with manual weight loading.
     transformers 5.x from_pretrained silently fails to apply checkpoint weights
     for unregistered model types, so we load them manually via load_state_dict."""
@@ -49,7 +52,8 @@ def _load_gliclass(model_name: str, classification_type: str = "multi-label", de
     model.load_state_dict(load_file(ckpt_path), strict=True)
 
     return GLiClassPipeline(
-        model, tokenizer,
+        model,
+        tokenizer,
         classification_type=classification_type,
         device=device,
         progress_bar=False,
@@ -89,8 +93,14 @@ def classify(text: str, labels_str: str, classification_type: str, threshold: fl
     gzm_scores = _apply_threshold(gzm_scores, threshold)
 
     # GLiClass (threshold=0.0 returns all labels; we filter manually below)
-    gc_pipeline = gliclass_pipelines.get(classification_type, gliclass_pipelines["multi-label"])
-    gc_results = gc_pipeline(text, labels, threshold=0.0,)[0]
+    gc_pipeline = gliclass_pipelines.get(
+        classification_type, gliclass_pipelines["multi-label"]
+    )
+    gc_results = gc_pipeline(
+        text,
+        labels,
+        threshold=0.0,
+    )[0]
     gc_scores = {r["label"]: round(r["score"], 4) for r in gc_results}
     gc_scores = _apply_threshold(gc_scores, threshold)
 
@@ -109,7 +119,6 @@ EVAL_EXAMPLES = _load_eval_examples()
 
 EXAMPLES = [
     # [text, labels, type, threshold, expected, why_not]
-
     # ── Fine-grained sentiment (GliZNet's strength) ──────────────────────────
     [
         "The restaurant was okay — nothing special, but the pasta was edible and the waiter tried his best.",
@@ -129,7 +138,6 @@ EXAMPLES = [
         "'neutral' — 'hoping for more' and 'barely lasts' express clear disappointment, not indifference. "
         "'very negative' — the reviewer concedes 'build quality is fine', softening the overall stance.",
     ],
-
     # ── Semantically close labels ────────────────────────────────────────────
     [
         "The CEO announced record quarterly profits while simultaneously laying off 2,000 employees to cut costs.",
@@ -151,7 +159,6 @@ EXAMPLES = [
         "'drug development' — coffee is not a drug being developed; this is observational research. "
         "'public health policy' — no policy or regulation is discussed.",
     ],
-
     # ── Rhetorical stance / intent ───────────────────────────────────────────
     [
         "Sure, let's just keep dumping plastic into the ocean. That'll definitely fix everything.",
@@ -174,7 +181,6 @@ EXAMPLES = [
         "'scientific evidence' — Denmark's track record is a policy outcome, not a scientific experiment. "
         "'emotional appeal' — the argument relies on data and logic, not emotion.",
     ],
-
     # ── Many labels with hard negatives ──────────────────────────────────────
     [
         "After years of training and countless sacrifices, the athlete finally stood on the Olympic podium, "
@@ -193,26 +199,34 @@ EXAMPLES = [
 
 # ── Helpers for evaluation ───────────────────────────────────────────────────
 
+
 def _get_ranked_scores(text, labels):
     """Return ranked (label, score) lists for all models, sorted by score desc.
     Always uses multi-label mode so every label gets a score."""
-    gz_output = gliznet_pipeline(text, labels, threshold=None, classification_type="multi-label")
+    gz_output = gliznet_pipeline(
+        text, labels, threshold=None, classification_type="multi-label"
+    )
     gz_ranked = sorted(
         [(item.label, item.score) for item in gz_output.labels],
-        key=lambda x: x[1], reverse=True,
+        key=lambda x: x[1],
+        reverse=True,
     )
 
-    gzm_output = gliznet_modern_pipeline(text, labels, threshold=None, classification_type="multi-label")
+    gzm_output = gliznet_modern_pipeline(
+        text, labels, threshold=None, classification_type="multi-label"
+    )
     gzm_ranked = sorted(
         [(item.label, item.score) for item in gzm_output.labels],
-        key=lambda x: x[1], reverse=True,
+        key=lambda x: x[1],
+        reverse=True,
     )
 
     gc_pipeline = gliclass_pipelines["multi-label"]
     gc_results = gc_pipeline(text, labels, threshold=0.0)[0]
     gc_ranked = sorted(
         [(r["label"], r["score"]) for r in gc_results],
-        key=lambda x: x[1], reverse=True,
+        key=lambda x: x[1],
+        reverse=True,
     )
 
     return gz_ranked, gzm_ranked, gc_ranked
@@ -250,10 +264,17 @@ def _example_metrics(ranked, expected_set, threshold):
     f1 = f1_score(y_true, y_pred, zero_division=0.0)
 
     return {
-        "hit@1": hit1, "hit@3": hit3, "mrr": mrr,
-        "ndcg@3": ndcg3, "ndcg@5": ndcg5, "ndcg": ndcg_full,
-        "precision": precision, "recall": recall, "f1": f1,
-        "y_true": y_true, "y_scores": y_scores,
+        "hit@1": hit1,
+        "hit@3": hit3,
+        "mrr": mrr,
+        "ndcg@3": ndcg3,
+        "ndcg@5": ndcg5,
+        "ndcg": ndcg_full,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "y_true": y_true,
+        "y_scores": y_scores,
     }
 
 
@@ -264,7 +285,9 @@ def _sample_random():
     ex = random.choice(EVAL_EXAMPLES)
     labels_str = ", ".join(ex["labels"])
     expected_str = ", ".join(ex["expected"])
-    why_not_lines = [f"'{k}' — {v}" for k, v in ex.get("not_labels_explained", {}).items()]
+    why_not_lines = [
+        f"'{k}' — {v}" for k, v in ex.get("not_labels_explained", {}).items()
+    ]
     why_not_str = "\n".join(why_not_lines)
 
     gz_ranked, gzm_ranked, gc_ranked = _get_ranked_scores(ex["text"], ex["labels"])
@@ -273,9 +296,14 @@ def _sample_random():
     gc_display = {l: round(s, 4) for l, s in gc_ranked}
 
     return (
-        ex["text"], labels_str, "multi-label",
-        expected_str, why_not_str,
-        gz_display, gzm_display, gc_display,
+        ex["text"],
+        labels_str,
+        "multi-label",
+        expected_str,
+        why_not_str,
+        gz_display,
+        gzm_display,
+        gc_display,
     )
 
 
@@ -286,7 +314,17 @@ def _run_full_eval(threshold, progress=gr.Progress()):
         return "No examples loaded.", pd.DataFrame()
 
     rows = []
-    metric_keys = ("hit@1", "hit@3", "mrr", "ndcg@3", "ndcg@5", "ndcg", "precision", "recall", "f1")
+    metric_keys = (
+        "hit@1",
+        "hit@3",
+        "mrr",
+        "ndcg@3",
+        "ndcg@5",
+        "ndcg",
+        "precision",
+        "recall",
+        "f1",
+    )
     gz_agg = {k: [] for k in metric_keys}
     gzm_agg = {k: [] for k in metric_keys}
     gc_agg = {k: [] for k in metric_keys}
@@ -333,13 +371,15 @@ def _run_full_eval(threshold, progress=gr.Progress()):
         gzm_top = _top_until_covered(gzm_ranked, expected)
         gc_top = _top_until_covered(gc_ranked, expected)
 
-        rows.append({
-            "text": ex["text"][:80] + ("…" if len(ex["text"]) > 80 else ""),
-            "expected": ", ".join(sorted(expected)),
-            "GliZNet-DeBERTa ranking": gz_top,
-            "GliZNet-ModernBERT ranking": gzm_top,
-            "GLiClass ranking": gc_top,
-        })
+        rows.append(
+            {
+                "text": ex["text"][:80] + ("…" if len(ex["text"]) > 80 else ""),
+                "expected": ", ".join(sorted(expected)),
+                "GliZNet-DeBERTa ranking": gz_top,
+                "GliZNet-ModernBERT ranking": gzm_top,
+                "GLiClass ranking": gc_top,
+            }
+        )
 
     n = len(EVAL_EXAMPLES)
 
@@ -357,11 +397,17 @@ def _run_full_eval(threshold, progress=gr.Progress()):
         gc_auc = float("nan")
 
     ranking_keys = [
-        ("Hit@1", "hit@1"), ("Hit@3", "hit@3"), ("MRR", "mrr"),
-        ("NDCG@3", "ndcg@3"), ("NDCG@5", "ndcg@5"), ("NDCG", "ndcg"),
+        ("Hit@1", "hit@1"),
+        ("Hit@3", "hit@3"),
+        ("MRR", "mrr"),
+        ("NDCG@3", "ndcg@3"),
+        ("NDCG@5", "ndcg@5"),
+        ("NDCG", "ndcg"),
     ]
     clf_keys = [
-        ("Precision", "precision"), ("Recall", "recall"), ("F1", "f1"),
+        ("Precision", "precision"),
+        ("Recall", "recall"),
+        ("F1", "f1"),
     ]
 
     lines = [
@@ -415,19 +461,34 @@ with gr.Blocks(title="Zero-Shot Classification: GliZNet vs GLiClass") as demo:
     with gr.Tabs():
         # ── Tab 1: Interactive playground ─────────────────────────────────
         with gr.TabItem("Playground"):
-            gr.Markdown("Enter your own text and labels, or click **Random Example** to load one from the eval set.")
+            gr.Markdown(
+                "Enter your own text and labels, or click **Random Example** to load one from the eval set."
+            )
 
             with gr.Row():
-                text_input = gr.Textbox(label="Text", lines=4, placeholder="Enter text to classify...")
-                labels_input = gr.Textbox(label="Labels (comma-separated)", placeholder="positive, negative, neutral")
+                text_input = gr.Textbox(
+                    label="Text", lines=4, placeholder="Enter text to classify..."
+                )
+                labels_input = gr.Textbox(
+                    label="Labels (comma-separated)",
+                    placeholder="positive, negative, neutral",
+                )
 
             with gr.Row():
-                cls_type = gr.Radio(["multi-label", "multi-class"], label="Classification Type", value="multi-label")
-                threshold = gr.Slider(0.0, 1.0, value=0.0, step=0.05, label="Threshold (0 = show all)")
+                cls_type = gr.Radio(
+                    ["multi-label", "multi-class"],
+                    label="Classification Type",
+                    value="multi-label",
+                )
+                threshold = gr.Slider(
+                    0.0, 1.0, value=0.0, step=0.05, label="Threshold (0 = show all)"
+                )
 
             with gr.Row():
                 expected_box = gr.Textbox(label="Expected Labels", interactive=False)
-                why_not_box = gr.Textbox(label="Why Not? (hard negatives)", interactive=False, lines=3)
+                why_not_box = gr.Textbox(
+                    label="Why Not? (hard negatives)", interactive=False, lines=3
+                )
 
             with gr.Row():
                 random_btn = gr.Button("🎲 Random Example", variant="secondary")
@@ -447,15 +508,33 @@ with gr.Blocks(title="Zero-Shot Classification: GliZNet vs GLiClass") as demo:
             random_btn.click(
                 fn=_sample_random,
                 inputs=[],
-                outputs=[text_input, labels_input, cls_type, expected_box, why_not_box, gz_out, gzm_out, gc_out],
+                outputs=[
+                    text_input,
+                    labels_input,
+                    cls_type,
+                    expected_box,
+                    why_not_box,
+                    gz_out,
+                    gzm_out,
+                    gc_out,
+                ],
             )
 
-            def _classify_example(text, labels_str, classification_type, threshold, _expected, _why_not):
+            def _classify_example(
+                text, labels_str, classification_type, threshold, _expected, _why_not
+            ):
                 return classify(text, labels_str, classification_type, threshold)
 
             gr.Examples(
                 examples=EXAMPLES,
-                inputs=[text_input, labels_input, cls_type, threshold, expected_box, why_not_box],
+                inputs=[
+                    text_input,
+                    labels_input,
+                    cls_type,
+                    threshold,
+                    expected_box,
+                    why_not_box,
+                ],
                 outputs=[gz_out, gzm_out, gc_out],
                 fn=_classify_example,
                 cache_examples=False,
@@ -473,7 +552,10 @@ with gr.Blocks(title="Zero-Shot Classification: GliZNet vs GLiClass") as demo:
             )
 
             eval_threshold = gr.Slider(
-                0.1, 0.9, value=0.5, step=0.05,
+                0.1,
+                0.9,
+                value=0.5,
+                step=0.05,
                 label="Multi-label threshold (labels with score ≥ threshold are predicted positive)",
             )
 
