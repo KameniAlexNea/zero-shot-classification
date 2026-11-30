@@ -306,6 +306,10 @@ class LabelReconstructionLoss(nn.Module):
     embedding matrix. The target is always the clean label token, stored by the
     data pipeline before corruption; the target's own hidden state is never
     used. The auxiliary head is training-only and is discarded afterwards.
+
+    Memory note: the vocabulary projection is the dominant cost. It is bounded
+    by sampling at most ``reconstruction_max_targets`` label tokens per batch
+    and by decoding them in chunks of ``reconstruction_chunk_size``.
     """
 
     def __init__(self, config: GliZNetConfig):
@@ -318,6 +322,7 @@ class LabelReconstructionLoss(nn.Module):
         self.hidden_size = config.backbone_config.hidden_size
         self.min_window = config.reconstruction_min_window
         self.max_window = config.reconstruction_max_window
+        self.max_targets = config.reconstruction_max_targets
         self.detach_embeddings = config.reconstruction_detach_embeddings
         self.chunk_size = config.reconstruction_chunk_size
         self.head = BoundaryWindowReconstructionHead(
@@ -360,6 +365,18 @@ class LabelReconstructionLoss(nn.Module):
         device = hidden_states.device
         seq_len = hidden_states.shape[1]
         num_targets = targets.numel()
+
+        # The projection to the full vocabulary costs 2 * V * num_targets bytes
+        # and autograd retains it until backward, so peak memory grows with the
+        # number of label tokens in the batch. Sampling a fixed-size subset
+        # bounds that cost; the resulting loss is an unbiased estimate of the
+        # mean over all label tokens.
+        if 0 < self.max_targets < num_targets:
+            select = torch.randperm(num_targets, device=device)[: self.max_targets]
+            batch_idx = batch_idx[select]
+            target_pos = target_pos[select]
+            targets = targets[select]
+            num_targets = targets.numel()
 
         # Paper: w in [w_min, w_max], l in {i-w+2, ..., i-1}, r = l+w-1.
         widths = torch.randint(

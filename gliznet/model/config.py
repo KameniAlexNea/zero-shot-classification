@@ -22,6 +22,8 @@ class GliZNetConfig(PretrainedConfig):
                                         (80% [MASK], 10% random, 10% unchanged).
         reconstruction_min_window: Minimum boundary-window width (paper: 3).
         reconstruction_max_window: Maximum boundary-window width (paper: 12).
+        reconstruction_max_targets: Maximum label tokens reconstructed per batch
+                                    (0 = no cap). Bounds the vocabulary projection cost.
         reconstruction_dropout: Dropout applied inside the reconstruction decoder.
         reconstruction_detach_embeddings: Detach the token embedding matrix in the decoder
                                           (avoids tug-of-war with the main objective).
@@ -47,9 +49,10 @@ class GliZNetConfig(PretrainedConfig):
         reconstruction_corruption_rate: float = 0.3,
         reconstruction_min_window: int = 3,
         reconstruction_max_window: int = 12,
+        reconstruction_max_targets: int = 256,
         reconstruction_dropout: float = 0.1,
         reconstruction_detach_embeddings: bool = True,
-        reconstruction_chunk_size: int = 4096,
+        reconstruction_chunk_size: int = 256,
         # One-vs-negatives margin: negatives are shifted up by this value before logsumexp,
         # forcing the model to maintain a gap of at least `m` between positive and negative logits.
         supcon_margin: float = 0.0,
@@ -75,6 +78,8 @@ class GliZNetConfig(PretrainedConfig):
             raise ValueError(
                 "reconstruction_max_window must be >= reconstruction_min_window"
             )
+        if reconstruction_max_targets < 0:
+            raise ValueError("reconstruction_max_targets must be >= 0")
         if reconstruction_chunk_size <= 0:
             raise ValueError("reconstruction_chunk_size must be a positive integer")
 
@@ -93,6 +98,7 @@ class GliZNetConfig(PretrainedConfig):
         self.reconstruction_corruption_rate = reconstruction_corruption_rate
         self.reconstruction_min_window = reconstruction_min_window
         self.reconstruction_max_window = reconstruction_max_window
+        self.reconstruction_max_targets = reconstruction_max_targets
         self.reconstruction_dropout = reconstruction_dropout
         self.reconstruction_detach_embeddings = reconstruction_detach_embeddings
         self.reconstruction_chunk_size = reconstruction_chunk_size

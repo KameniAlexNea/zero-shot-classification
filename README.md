@@ -163,6 +163,8 @@ config = GliZNetConfig(
     alignment_loss_weight=0.2,       # Cosine alignment regularization
     label_reconstruction_weight=0.003,  # Boundary-window label reconstruction (paper λ)
     reconstruction_corruption_rate=0.3, # 80/10/10 label-token corruption
+    reconstruction_max_targets=256,     # Bounds the V x M projection memory
+    reconstruction_chunk_size=256,      # Rows projected per chunk
     supcon_margin=0.25,              # Additive margin for softmax
     focal_gamma=1.85,                # Focal loss gamma
 )

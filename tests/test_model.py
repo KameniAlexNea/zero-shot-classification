@@ -484,6 +484,39 @@ class TestLabelReconstruction:
         )
         assert out["reconstruction"].item() == pytest.approx(0.0)
 
+    def test_target_cap_bounds_work(self):
+        """The vocabulary projection must only score the capped number of targets."""
+        from gliznet.model.losses import LabelReconstructionLoss
+
+        cfg = _reconstruction_config(reconstruction_max_targets=2)
+        loss_fn = LabelReconstructionLoss(cfg)
+
+        calls = []
+
+        class _Spy(torch.nn.Module):
+            def forward(self, x):
+                calls.append(x.shape[0])
+                return x
+
+        loss_fn.head = _Spy()
+
+        hidden_states = torch.randn(1, 16, 8)
+        attention_mask = torch.ones(1, 16, dtype=torch.long)
+        recon_mask = torch.zeros(1, 16, dtype=torch.bool)
+        recon_mask[:, 4:12] = True
+        recon_targets = torch.full((1, 16), -100, dtype=torch.long)
+        recon_targets[:, 4:12] = torch.arange(11, 19)
+
+        out = loss_fn(
+            hidden_states=hidden_states,
+            attention_mask=attention_mask,
+            reconstruction_mask=recon_mask,
+            reconstruction_targets=recon_targets,
+            token_embedding_weight=torch.randn(32, 8),
+        )
+        assert torch.isfinite(out)
+        assert calls and max(calls) <= 2
+
     def test_model_forward_with_masked_reconstruction(self):
         model = _make_model(
             losses=["softmax", "reconstruction"],

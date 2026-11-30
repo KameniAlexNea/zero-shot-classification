@@ -64,6 +64,14 @@ class ModelArgs:
         default=12,
         metadata={"help": "Maximum boundary-window width (paper: 12)"},
     )
+    reconstruction_max_targets: int = field(
+        default=256,
+        metadata={
+            "help": "Maximum label tokens reconstructed per batch (0 = no cap). "
+            "Bounds the V x M vocabulary projection: 2*V*M bytes are retained "
+            "until backward."
+        },
+    )
     reconstruction_dropout: float = field(
         default=0.1,
         metadata={"help": "Dropout applied inside the reconstruction decoder"},
@@ -76,9 +84,10 @@ class ModelArgs:
         },
     )
     reconstruction_chunk_size: int = field(
-        default=4096,
+        default=256,
         metadata={
-            "help": "Label-token positions decoded per chunk (peak-memory control)"
+            "help": "Label-token positions decoded per chunk (peak-memory control). "
+            "Each chunk allocates V*chunk_size elements."
         },
     )
 

@@ -36,6 +36,8 @@ nohup accelerate launch train_gliznet.py \
     --alignment_loss_weight 0.2 \
     --label_reconstruction_weight 0.003 \
     --reconstruction_corruption_rate 0.3 \
+    --reconstruction_max_targets 256 \
+    --reconstruction_chunk_size 256 \
     \
     `# Data Configuration` \
     --dataset_path alexneakameni/ZSHOT-HARDSET-v2 \
