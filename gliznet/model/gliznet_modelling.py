@@ -98,12 +98,25 @@ class GliZNetForSequenceClassification(GliZNetPreTrainedModel):
         model.resize_token_embeddings(len(tokenizer))
         return model
 
+    def _token_embedding_weight(self) -> torch.Tensor | None:
+        """Return the backbone's input embedding matrix, if available.
+
+        The reconstruction loss uses it as a tied output projection, avoiding a
+        large ``V x D`` decoder head.
+        """
+        if not hasattr(self.backbone, "get_input_embeddings"):
+            return None
+        embeddings = self.backbone.get_input_embeddings()
+        return embeddings.weight if embeddings is not None else None
+
     def forward(
         self,
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         lmask: torch.Tensor,
         labels: torch.Tensor | None = None,
+        reconstruction_targets: torch.Tensor | None = None,
+        reconstruction_mask: torch.Tensor | None = None,
         return_stats: bool = False,
         return_dict: bool = True,
         **_,
@@ -146,6 +159,11 @@ class GliZNetForSequenceClassification(GliZNetPreTrainedModel):
                 label_ids=label_ids,
                 label_embeddings=label_embeddings,
                 text_embeddings=text_embeddings,
+                hidden_states=hidden_states,
+                attention_mask=attention_mask,
+                reconstruction_targets=reconstruction_targets,
+                reconstruction_mask=reconstruction_mask,
+                token_embedding_weight=self._token_embedding_weight(),
             )
             loss = loss_dict["total"]
             # Reconstruct dense (B, max_labels) logits so the Trainer can all_gather

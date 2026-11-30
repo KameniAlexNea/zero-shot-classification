@@ -89,3 +89,54 @@ def test_dataloader_with_collate(dataset):
     assert item["lmask"].shape == (2, L)
     assert isinstance(item["labels"], torch.Tensor)
     assert item["labels"].shape == (2, 2)
+
+
+def test_corrupt_label_tokens():
+    from gliznet.data import _corrupt_label_tokens
+
+    input_ids = torch.tensor([1, 2, 3, 11, 12, 10, 21, 22, 23, 10])
+    lmask = torch.tensor([0, 0, 0, 1, 1, 0, 2, 2, 2, 0])
+    labels = torch.tensor([1.0, 0.0])
+
+    corrupted, new_labels, targets, mask = _corrupt_label_tokens(
+        input_ids,
+        lmask,
+        labels,
+        mask_token_id=99,
+        corruption_rate=1.0,
+        vocab_size=32,
+        generator=torch.Generator().manual_seed(0),
+    )
+
+    assert mask.tolist() == (lmask > 0).tolist()
+    assert targets[mask].tolist() == input_ids[mask].tolist()
+    assert (new_labels == -100).all()
+    assert not torch.equal(corrupted, input_ids)
+    assert (corrupted[mask] == 99).any()
+
+
+def test_collate_with_reconstruction_fields():
+    item0 = {
+        "input_ids": torch.tensor([1, 2, 3, 4]),
+        "attention_mask": torch.ones(4, dtype=torch.long),
+        "lmask": torch.tensor([0, 1, 1, 0]),
+        "labels": torch.tensor([1.0]),
+        "reconstruction_targets": torch.tensor([-100, 11, 12, -100]),
+        "reconstruction_mask": torch.tensor([False, True, True, False]),
+    }
+    item1 = {
+        "input_ids": torch.tensor([1, 5, 6]),
+        "attention_mask": torch.ones(3, dtype=torch.long),
+        "lmask": torch.tensor([0, 1, 0]),
+        "labels": torch.tensor([0.0]),
+        "reconstruction_targets": torch.tensor([-100, 21, -100]),
+        "reconstruction_mask": torch.tensor([False, True, False]),
+    }
+
+    out = collate_fn([item0, item1])
+
+    assert out["reconstruction_targets"].shape == (2, 4)
+    assert out["reconstruction_mask"].shape == (2, 4)
+    assert out["reconstruction_targets"][1, 3].item() == -100
+    assert out["reconstruction_mask"][1, 3].item() is False
+    assert out["reconstruction_mask"].dtype == torch.bool

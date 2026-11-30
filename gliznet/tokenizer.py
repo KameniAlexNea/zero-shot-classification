@@ -73,6 +73,10 @@ class GliZNETTokenizer:
     def max_length(self) -> int:
         return self.tokenizer.model_max_length or 1_000_000
 
+    @property
+    def mask_token_id(self) -> int | None:
+        return self.tokenizer.mask_token_id
+
     def _build_sequence(
         self, text: str, labels: list[str]
     ) -> tuple[list[int], list[int]]:

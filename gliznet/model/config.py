@@ -16,6 +16,16 @@ class GliZNetConfig(PretrainedConfig):
         supcon_loss_weight: Weight for multi-label softmax loss (legacy name; not true SupCon)
         label_repulsion_weight: Weight for VICReg collapse-prevention loss (default 0.0 — disabled).
         alignment_loss_weight: Weight for cosine alignment regularization between text/label embeddings.
+        label_reconstruction_weight: Weight for boundary-window label reconstruction
+                                     (default 0.003 — the paper's λ).
+        reconstruction_corruption_rate: Fraction of label tokens corrupted in the input
+                                        (80% [MASK], 10% random, 10% unchanged).
+        reconstruction_min_window: Minimum boundary-window width (paper: 3).
+        reconstruction_max_window: Maximum boundary-window width (paper: 12).
+        reconstruction_dropout: Dropout applied inside the reconstruction decoder.
+        reconstruction_detach_embeddings: Detach the token embedding matrix in the decoder
+                                          (avoids tug-of-war with the main objective).
+        reconstruction_chunk_size: Target positions decoded per chunk (peak-memory control).
     """
 
     model_type = "gliznet"
@@ -33,6 +43,13 @@ class GliZNetConfig(PretrainedConfig):
         supcon_loss_weight: float = 1.0,
         label_repulsion_weight: float = 0.0,
         alignment_loss_weight: float = 0.0,
+        label_reconstruction_weight: float = 0.003,
+        reconstruction_corruption_rate: float = 0.3,
+        reconstruction_min_window: int = 3,
+        reconstruction_max_window: int = 12,
+        reconstruction_dropout: float = 0.1,
+        reconstruction_detach_embeddings: bool = True,
+        reconstruction_chunk_size: int = 4096,
         # One-vs-negatives margin: negatives are shifted up by this value before logsumexp,
         # forcing the model to maintain a gap of at least `m` between positive and negative logits.
         supcon_margin: float = 0.0,
@@ -50,6 +67,16 @@ class GliZNetConfig(PretrainedConfig):
 
         if max_labels <= 0:
             raise ValueError("max_labels must be a positive integer")
+        if not 0.0 <= reconstruction_corruption_rate <= 1.0:
+            raise ValueError("reconstruction_corruption_rate must be in [0.0, 1.0]")
+        if reconstruction_min_window < 3:
+            raise ValueError("reconstruction_min_window must be at least 3")
+        if reconstruction_max_window < reconstruction_min_window:
+            raise ValueError(
+                "reconstruction_max_window must be >= reconstruction_min_window"
+            )
+        if reconstruction_chunk_size <= 0:
+            raise ValueError("reconstruction_chunk_size must be a positive integer")
 
         self.backbone_model = backbone_model
         self.dropout_rate = dropout_rate
@@ -62,6 +89,13 @@ class GliZNetConfig(PretrainedConfig):
         self.supcon_loss_weight = supcon_loss_weight
         self.label_repulsion_weight = label_repulsion_weight
         self.alignment_loss_weight = alignment_loss_weight
+        self.label_reconstruction_weight = label_reconstruction_weight
+        self.reconstruction_corruption_rate = reconstruction_corruption_rate
+        self.reconstruction_min_window = reconstruction_min_window
+        self.reconstruction_max_window = reconstruction_max_window
+        self.reconstruction_dropout = reconstruction_dropout
+        self.reconstruction_detach_embeddings = reconstruction_detach_embeddings
+        self.reconstruction_chunk_size = reconstruction_chunk_size
         self.supcon_margin = supcon_margin
         self.max_labels = max_labels
         self.scoring_method = scoring_method
@@ -69,7 +103,7 @@ class GliZNetConfig(PretrainedConfig):
         self.losses = (
             list(losses)
             if losses is not None
-            else ["softmax", "repulsion", "focal", "alignment"]
+            else ["softmax", "repulsion", "focal", "alignment", "reconstruction"]
         )
 
         # Resolve backbone_config without any network I/O.

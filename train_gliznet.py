@@ -64,6 +64,13 @@ def create_model_tokenizer(args: ModelArgs):
             supcon_loss_weight=args.supcon_loss_weight,
             label_repulsion_weight=args.label_repulsion_weight,
             alignment_loss_weight=args.alignment_loss_weight,
+            label_reconstruction_weight=args.label_reconstruction_weight,
+            reconstruction_corruption_rate=args.reconstruction_corruption_rate,
+            reconstruction_min_window=args.reconstruction_min_window,
+            reconstruction_max_window=args.reconstruction_max_window,
+            reconstruction_dropout=args.reconstruction_dropout,
+            reconstruction_detach_embeddings=args.reconstruction_detach_embeddings,
+            reconstruction_chunk_size=args.reconstruction_chunk_size,
             supcon_margin=args.supcon_margin,
             scoring_method=args.scoring_method,
             losses=args.losses,
@@ -88,6 +95,13 @@ def create_model_tokenizer(args: ModelArgs):
         supcon_loss_weight=args.supcon_loss_weight,
         label_repulsion_weight=args.label_repulsion_weight,
         alignment_loss_weight=args.alignment_loss_weight,
+        label_reconstruction_weight=args.label_reconstruction_weight,
+        reconstruction_corruption_rate=args.reconstruction_corruption_rate,
+        reconstruction_min_window=args.reconstruction_min_window,
+        reconstruction_max_window=args.reconstruction_max_window,
+        reconstruction_dropout=args.reconstruction_dropout,
+        reconstruction_detach_embeddings=args.reconstruction_detach_embeddings,
+        reconstruction_chunk_size=args.reconstruction_chunk_size,
         supcon_margin=args.supcon_margin,
         scoring_method=args.scoring_method,
         losses=args.losses,
@@ -210,8 +224,20 @@ def main():
         f"Dataset loaded - Train: {len(train_data)} with {added_size} added, Val: {len(val_data)}, Test: {len(testing_data)}"
     )
 
-    # Create datasets (note: token_dropout removed, should be in collate_fn if needed)
+    # Create datasets. Label corruption for boundary-window reconstruction is
+    # applied in add_tokenized_function for the training split only.
     logger.info("Tokenizing datasets...")
+
+    if model_args.label_reconstruction_weight > 0:
+        if tokenizer.mask_token_id is None:
+            raise ValueError(
+                "label_reconstruction_weight > 0 requires a tokenizer with a mask token."
+            )
+        if model_args.reconstruction_corruption_rate <= 0:
+            raise ValueError(
+                "Set reconstruction_corruption_rate > 0 to enable label "
+                "reconstruction masking."
+            )
 
     # Load text augmentation pipeline if enabled
     aug_pipeline = None
@@ -234,6 +260,14 @@ def main():
         as_transform=True,
         augmentation_pipeline=aug_pipeline,
         label_augmentation_pipeline=train_label_pipeline,
+        mask_token_id=(
+            tokenizer.mask_token_id
+            if model_args.label_reconstruction_weight > 0
+            and model_args.reconstruction_corruption_rate > 0
+            else None
+        ),
+        reconstruction_corruption_rate=model_args.reconstruction_corruption_rate,
+        vocab_size=len(tokenizer.tokenizer),
     )
 
     val_dataset = add_tokenized_function(

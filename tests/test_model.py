@@ -22,6 +22,10 @@ class DummyEncoder(nn.Module):
     def __init__(self, hidden_size):
         super().__init__()
         self.config = namedtuple("cfg", ("hidden_size",))(hidden_size)
+        self.embedding = nn.Embedding(30522, hidden_size)
+
+    def get_input_embeddings(self):
+        return self.embedding
 
     def forward(
         self,
@@ -84,11 +88,12 @@ def _tiny_backbone_cfg(**overrides) -> BertConfig:
     return BertConfig(**defaults)
 
 
-def _make_model():
+def _make_model(**overrides):
     cfg = GliZNetConfig(
         backbone_model="bert-base-uncased",
         backbone_config=_tiny_backbone_cfg(),
         lab_token_id=LAB_TOKEN_ID,
+        **overrides,
     )
     model = GliZNetForSequenceClassification(cfg)
     model.backbone = DummyEncoder(HIDDEN)
@@ -247,6 +252,8 @@ class TestBackboneWeightIntegrity:
 def _default_config(**overrides):
     cfg = GliZNetConfig(
         backbone_model="bert-base-uncased",
+        losses=["softmax", "repulsion", "focal", "alignment"],
+        label_reconstruction_weight=0.0,
         focal_loss_weight=1.0,
         supcon_loss_weight=1.0,
         label_repulsion_weight=0.0,
@@ -400,3 +407,101 @@ class TestGliZNetLoss:
         out = loss_fn(*_make_loss_inputs(batch=batch_size, n_labels=3))
         assert torch.isfinite(self._total(out, cfg))
         assert self._total(out, cfg).item() >= 0.0
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Label reconstruction (decoder head + loss)
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+def _reconstruction_config(**overrides):
+    cfg = GliZNetConfig(
+        backbone_model="bert-base-uncased",
+        backbone_config=_tiny_backbone_cfg(vocab_size=32),
+        losses=["reconstruction"],
+        label_reconstruction_weight=0.1,
+        reconstruction_min_window=3,
+        reconstruction_max_window=6,
+    )
+    for k, v in overrides.items():
+        setattr(cfg, k, v)
+    return cfg
+
+
+def _reconstruction_batch(batch=1, seq_len=16, hidden=8):
+    hidden_states = torch.randn(batch, seq_len, hidden, requires_grad=True)
+    attention_mask = torch.ones(batch, seq_len, dtype=torch.long)
+    reconstruction_mask = torch.zeros(batch, seq_len, dtype=torch.bool)
+    reconstruction_targets = torch.full((batch, seq_len), -100, dtype=torch.long)
+    # Place targets in the middle so every sampled window has valid boundaries.
+    label_pos = torch.arange(4, 8)
+    reconstruction_mask[:, label_pos] = True
+    reconstruction_targets[:, label_pos] = torch.tensor([11, 12, 13, 14])
+    return hidden_states, attention_mask, reconstruction_mask, reconstruction_targets
+
+
+class TestLabelReconstruction:
+    def test_reconstruction_enabled_by_default(self):
+        cfg = GliZNetConfig(
+            backbone_model="bert-base-uncased",
+            backbone_config=_tiny_backbone_cfg(),
+        )
+        assert "reconstruction" in cfg.losses
+        assert cfg.label_reconstruction_weight == pytest.approx(0.003)
+
+    def test_loss_is_finite_and_gradients_flow(self):
+        loss_fn = GliZNetLoss.from_config(_reconstruction_config())
+        hidden_states, attention_mask, recon_mask, recon_targets = (
+            _reconstruction_batch()
+        )
+        out = loss_fn(
+            torch.randn(4, 1),
+            torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
+            torch.tensor([0, 0, 0, 0]),
+            torch.tensor([1, 2, 3, 4]),
+            torch.randn(4, 8),
+            hidden_states=hidden_states,
+            attention_mask=attention_mask,
+            reconstruction_mask=recon_mask,
+            reconstruction_targets=recon_targets,
+            token_embedding_weight=torch.randn(32, 8),
+        )
+        assert "reconstruction" in out
+        assert torch.isfinite(out["reconstruction"])
+        assert out["reconstruction"].item() > 0.0
+        out["reconstruction"].backward()
+        assert hidden_states.grad is not None
+        assert hidden_states.grad.isfinite().all()
+
+    def test_missing_reconstruction_inputs_returns_zero(self):
+        loss_fn = GliZNetLoss.from_config(_reconstruction_config())
+        out = loss_fn(
+            torch.randn(4, 1),
+            torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
+            torch.tensor([0, 0, 0, 0]),
+            torch.tensor([1, 2, 3, 4]),
+            torch.randn(4, 8),
+        )
+        assert out["reconstruction"].item() == pytest.approx(0.0)
+
+    def test_model_forward_with_masked_reconstruction(self):
+        model = _make_model(
+            losses=["softmax", "reconstruction"],
+            label_reconstruction_weight=0.1,
+            reconstruction_min_window=3,
+            reconstruction_max_window=3,
+        )
+        reconstruction_mask = LMASK > 0
+        reconstruction_targets = torch.full_like(INPUT_IDS, -100)
+        reconstruction_targets[reconstruction_mask] = INPUT_IDS[reconstruction_mask]
+        out = model(
+            input_ids=INPUT_IDS,
+            attention_mask=ATTN,
+            lmask=LMASK,
+            labels=LABELS,
+            reconstruction_targets=reconstruction_targets,
+            reconstruction_mask=reconstruction_mask,
+        )
+        assert out.loss is not None
+        assert torch.isfinite(out.loss)
+        assert out.loss.item() >= 0.0

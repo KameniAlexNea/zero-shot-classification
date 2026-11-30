@@ -77,6 +77,56 @@ def load_dataset(
     return ds.select_columns(["text", LabelName.ltext, LabelName.lint])
 
 
+def _corrupt_label_tokens(
+    input_ids: torch.Tensor,
+    lmask: torch.Tensor,
+    labels: torch.Tensor,
+    mask_token_id: int,
+    corruption_rate: float,
+    vocab_size: int,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Corrupt label tokens and return clean reconstruction targets.
+
+    Corruption follows the paper's 80/10/10 scheme: 80% ``[MASK]``, 10% random
+    token, 10% unchanged. Every label-token position is a reconstruction target;
+    ``reconstruction_targets`` stores the clean token ids, and
+    ``reconstruction_mask`` marks those positions. Labels containing at least
+    one corrupted token are set to -100 so the main classification loss ignores
+    their corrupted representations.
+    """
+    input_ids = input_ids.clone()
+    reconstruction_mask = lmask > 0
+    reconstruction_targets = torch.full_like(input_ids, -100)
+    reconstruction_targets[reconstruction_mask] = input_ids[reconstruction_mask]
+
+    label_positions = torch.nonzero(reconstruction_mask, as_tuple=True)[0]
+    if label_positions.numel() == 0 or corruption_rate <= 0.0:
+        return input_ids, labels, reconstruction_targets, reconstruction_mask
+
+    corrupt = torch.rand(label_positions.numel(), generator=generator) < corruption_rate
+    corrupt_positions = label_positions[corrupt]
+    if corrupt_positions.numel() == 0:
+        return input_ids, labels, reconstruction_targets, reconstruction_mask
+
+    draw = torch.rand(corrupt_positions.numel(), generator=generator)
+    mask_sel = draw < 0.8
+    random_sel = (draw >= 0.8) & (draw < 0.9)
+    input_ids[corrupt_positions[mask_sel]] = mask_token_id
+    if random_sel.any():
+        random_ids = torch.randint(
+            0,
+            vocab_size,
+            (int(random_sel.sum()),),
+            generator=generator,
+        )
+        input_ids[corrupt_positions[random_sel]] = random_ids
+
+    corrupted_labels = torch.unique(lmask[corrupt_positions])
+    labels[corrupted_labels - 1] = -100.0
+    return input_ids, labels, reconstruction_targets, reconstruction_mask
+
+
 def add_tokenized_function(
     hf_dataset: datasets.Dataset,
     tokenizer: GliZNETTokenizer,
@@ -88,6 +138,9 @@ def add_tokenized_function(
     as_transform: bool = True,
     augmentation_pipeline: AugmentationPipeline | None = None,
     label_augmentation_pipeline: LabelAugmentationPipeline | None = None,
+    mask_token_id: int | None = None,
+    reconstruction_corruption_rate: float = 0.0,
+    vocab_size: int | None = None,
 ) -> datasets.Dataset:
     """Tokenize the HuggingFace dataset using the GliZNETTokenizer.
 
@@ -146,12 +199,42 @@ def add_tokenized_function(
             num_fitted = int(lmask_row.max().item()) if lmask_row.any() else 0
             truncated_labels.append(label_tensor[:num_fitted])
 
-        return {
+        reconstruction_targets = None
+        reconstruction_mask = None
+        if mask_token_id is not None and reconstruction_corruption_rate > 0.0:
+            input_ids = tokenized["input_ids"].clone()
+            targets_list = []
+            masks_list = []
+            for i in range(input_ids.shape[0]):
+                (
+                    input_ids[i],
+                    truncated_labels[i],
+                    targets_i,
+                    mask_i,
+                ) = _corrupt_label_tokens(
+                    input_ids[i],
+                    tokenized["lmask"][i],
+                    truncated_labels[i],
+                    mask_token_id,
+                    reconstruction_corruption_rate,
+                    vocab_size or len(tokenizer.tokenizer),
+                )
+                targets_list.append(targets_i)
+                masks_list.append(mask_i)
+            tokenized["input_ids"] = input_ids
+            reconstruction_targets = torch.stack(targets_list)
+            reconstruction_mask = torch.stack(masks_list)
+
+        result = {
             "input_ids": tokenized["input_ids"],
             "attention_mask": tokenized["attention_mask"],
             "lmask": tokenized["lmask"],
             "labels": truncated_labels,
         }
+        if reconstruction_targets is not None:
+            result["reconstruction_targets"] = reconstruction_targets
+            result["reconstruction_mask"] = reconstruction_mask
+        return result
 
     if as_transform:
         return hf_dataset.with_transform(tokenize_function)
@@ -177,7 +260,7 @@ def collate_fn(batch: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
     """
     # Handle single dict (from with_transform)
     if isinstance(batch, dict):
-        return {
+        result = {
             "input_ids": (
                 batch["input_ids"]
                 if isinstance(batch["input_ids"], torch.Tensor)
@@ -199,6 +282,14 @@ def collate_fn(batch: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
                 else torch.tensor(batch["labels"])
             ),
         }
+        if "reconstruction_targets" in batch:
+            result["reconstruction_targets"] = torch.as_tensor(
+                batch["reconstruction_targets"]
+            )
+            result["reconstruction_mask"] = torch.as_tensor(
+                batch["reconstruction_mask"]
+            ).bool()
+        return result
 
     # Dynamic padding: pad input_ids / attention_mask / lmask to the longest
     # sequence in the batch. This avoids wasting compute on padding tokens.
@@ -217,9 +308,27 @@ def collate_fn(batch: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
         [item["labels"] for item in batch], batch_first=True, padding_value=-100
     )
 
-    return {
+    reconstruction_targets = None
+    reconstruction_mask = None
+    if batch and "reconstruction_targets" in batch[0]:
+        reconstruction_targets = pad_sequence(
+            [item["reconstruction_targets"] for item in batch],
+            batch_first=True,
+            padding_value=-100,
+        )
+        reconstruction_mask = pad_sequence(
+            [item["reconstruction_mask"].to(torch.long) for item in batch],
+            batch_first=True,
+            padding_value=0,
+        ).bool()
+
+    result = {
         "input_ids": input_ids,
         "attention_mask": attention_mask,
         "lmask": lmask,
         "labels": labels,
     }
+    if reconstruction_targets is not None:
+        result["reconstruction_targets"] = reconstruction_targets
+        result["reconstruction_mask"] = reconstruction_mask
+    return result

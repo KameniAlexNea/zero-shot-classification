@@ -150,7 +150,7 @@ GLiClass variants are the closest published competitors; all encode text and lab
 | Precision             | bf16                                                                                                                        |
 | Distributed training  | DDP via `accelerate launch`                                                                                               |
 | Hardware              | 2 × NVIDIA GPU                                                                                                             |
-| Loss                  | One-vs-negatives softmax (weight 0.8, margin 0.25) + focal loss (weight 1.2, γ=1.85, adaptive γ=0 for pure-class samples, class-balanced averaging) + label repulsion (weight 0.4) + alignment loss (weight 0.2, cosine embedding loss with margin=0.2, asymmetric weighting) |
+| Loss                  | One-vs-negatives softmax (weight 0.8, margin 0.25) + focal loss (weight 1.2, γ=1.85, adaptive γ=0 for pure-class samples, class-balanced averaging) + label repulsion (weight 0.4) + alignment loss (weight 0.2, cosine embedding loss with margin=0.2, asymmetric weighting) + boundary-window label reconstruction (weight 0.003, 30% label-token corruption at 80/10/10, windows 3–12) |
 | Max labels per sample | 20                                                                                                                          |
 | Label enrichment      | `LabelContextAttention`: each label attends to peers + their first-pass text evidence (cooperative routing)                 |
 | Text augmentation     | nlpaug pipeline (keyboard typos, OCR typos, char swap/delete, word delete, spelling errors, suffix truncation, case change) |
