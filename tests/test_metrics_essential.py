@@ -11,7 +11,7 @@ Covers:
 import numpy as np
 import pytest
 
-from gliznet.metrics import (
+from train_gliznet.metrics import (
     _ndcg_at_k,
     _sigmoid,
     compute_metrics,

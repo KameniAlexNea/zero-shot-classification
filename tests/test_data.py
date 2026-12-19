@@ -5,9 +5,9 @@ import torch
 from datasets import Dataset
 from torch.utils.data import DataLoader
 
-from gliznet import LabelName
-from gliznet.data import add_tokenized_function, collate_fn
 from gliznet.tokenizer import GliZNETTokenizer
+from train_gliznet import LabelName
+from train_gliznet.data import add_tokenized_function, collate_fn
 
 
 @pytest.fixture(scope="module")
@@ -92,7 +92,7 @@ def test_dataloader_with_collate(dataset):
 
 
 def test_corrupt_label_tokens():
-    from gliznet.data import _corrupt_label_tokens
+    from train_gliznet.data import _corrupt_label_tokens
 
     input_ids = torch.tensor([1, 2, 3, 11, 12, 10, 21, 22, 23, 10])
     lmask = torch.tensor([0, 0, 0, 1, 1, 0, 2, 2, 2, 0])

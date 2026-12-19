@@ -11,7 +11,7 @@ from transformers import AutoModel, BertConfig
 
 from gliznet.model import GliZNetConfig, GliZNetForSequenceClassification
 from gliznet.model.aggregator import LabelAggregator
-from gliznet.model.losses import GliZNetLoss
+from train_gliznet.losses import GliZNetLoss, GliZNetLossConfig
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Shared fixtures
@@ -108,24 +108,31 @@ def _make_model(**overrides):
 
 
 class TestForwardPass:
-    def test_no_labels_no_loss(self):
+    def test_forward_returns_sparse_logits(self):
         model = _make_model()
-        out = model(input_ids=INPUT_IDS, attention_mask=ATTN, lmask=LMASK, labels=None)
+        out = model(input_ids=INPUT_IDS, attention_mask=ATTN, lmask=LMASK)
         assert "logits" in out
-        assert out.loss is None
+        assert out.batch_indices is None
+        assert out.hidden_states is None
 
-    def test_with_labels_loss_non_negative(self):
+    def test_return_stats_exposes_training_outputs(self):
         model = _make_model()
         out = model(
-            input_ids=INPUT_IDS, attention_mask=ATTN, lmask=LMASK, labels=LABELS
+            input_ids=INPUT_IDS,
+            attention_mask=ATTN,
+            lmask=LMASK,
+            return_stats=True,
         )
-        assert "loss" in out
-        assert isinstance(out["loss"], torch.Tensor)
-        assert out["loss"].item() >= 0.0
+        n_spans = out.logits.shape[0]
+        assert out.batch_indices.shape == (n_spans,)
+        assert out.label_ids.shape == (n_spans,)
+        assert out.label_embeddings.shape == (n_spans, HIDDEN)
+        assert out.text_embeddings.shape == (n_spans, HIDDEN)
+        assert out.hidden_states.shape == (*INPUT_IDS.shape, HIDDEN)
 
     def test_logits_shape(self):
         model = _make_model()
-        out = model(input_ids=INPUT_IDS, attention_mask=ATTN, lmask=LMASK, labels=None)
+        out = model(input_ids=INPUT_IDS, attention_mask=ATTN, lmask=LMASK)
         assert out["logits"].shape == (2, 1)
 
 
@@ -250,8 +257,8 @@ class TestBackboneWeightIntegrity:
 
 
 def _default_config(**overrides):
-    cfg = GliZNetConfig(
-        backbone_model="bert-base-uncased",
+    cfg = GliZNetLossConfig(
+        hidden_size=HIDDEN,
         losses=["softmax", "repulsion", "focal", "alignment"],
         label_reconstruction_weight=0.0,
         focal_loss_weight=1.0,
@@ -415,9 +422,8 @@ class TestGliZNetLoss:
 
 
 def _reconstruction_config(**overrides):
-    cfg = GliZNetConfig(
-        backbone_model="bert-base-uncased",
-        backbone_config=_tiny_backbone_cfg(vocab_size=32),
+    cfg = GliZNetLossConfig(
+        hidden_size=HIDDEN,
         losses=["reconstruction"],
         label_reconstruction_weight=0.1,
         reconstruction_min_window=3,
@@ -442,10 +448,7 @@ def _reconstruction_batch(batch=1, seq_len=16, hidden=8):
 
 class TestLabelReconstruction:
     def test_reconstruction_enabled_by_default(self):
-        cfg = GliZNetConfig(
-            backbone_model="bert-base-uncased",
-            backbone_config=_tiny_backbone_cfg(),
-        )
+        cfg = GliZNetLossConfig(hidden_size=HIDDEN)
         assert "reconstruction" in cfg.losses
         assert cfg.label_reconstruction_weight == pytest.approx(0.003)
 
@@ -486,7 +489,7 @@ class TestLabelReconstruction:
 
     def test_target_cap_bounds_work(self):
         """The vocabulary projection must only score the capped number of targets."""
-        from gliznet.model.losses import LabelReconstructionLoss
+        from train_gliznet.losses import LabelReconstructionLoss
 
         cfg = _reconstruction_config(reconstruction_max_targets=2)
         loss_fn = LabelReconstructionLoss(cfg)
@@ -517,13 +520,8 @@ class TestLabelReconstruction:
         assert torch.isfinite(out)
         assert calls and max(calls) <= 2
 
-    def test_model_forward_with_masked_reconstruction(self):
-        model = _make_model(
-            losses=["softmax", "reconstruction"],
-            label_reconstruction_weight=0.1,
-            reconstruction_min_window=3,
-            reconstruction_max_window=3,
-        )
+    def test_model_outputs_feed_reconstruction_loss(self):
+        model = _make_model()
         reconstruction_mask = LMASK > 0
         reconstruction_targets = torch.full_like(INPUT_IDS, -100)
         reconstruction_targets[reconstruction_mask] = INPUT_IDS[reconstruction_mask]
@@ -531,10 +529,95 @@ class TestLabelReconstruction:
             input_ids=INPUT_IDS,
             attention_mask=ATTN,
             lmask=LMASK,
+            return_stats=True,
+        )
+        loss_fn = GliZNetLoss.from_config(
+            _reconstruction_config(reconstruction_max_window=3)
+        )
+        loss = loss_fn(
+            logits=out.logits,
             labels=LABELS,
+            batch_indices=out.batch_indices,
+            label_ids=out.label_ids,
+            label_embeddings=out.label_embeddings,
+            text_embeddings=out.text_embeddings,
+            hidden_states=out.hidden_states,
+            attention_mask=ATTN,
             reconstruction_targets=reconstruction_targets,
             reconstruction_mask=reconstruction_mask,
+            token_embedding_weight=torch.randn(30522, HIDDEN),
+        )["total"]
+        assert torch.isfinite(loss)
+        assert loss.item() >= 0.0
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Trainer-owned loss (train_gliznet)
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+class TestTrainerLoss:
+    def _make_trainer(self, tmp_path, **loss_overrides):
+        from transformers import TrainingArguments
+
+        from train_gliznet.trainer import GliZNetTrainer
+
+        model = _make_model()
+        loss_fn = GliZNetLoss.from_config(_reconstruction_config(**loss_overrides))
+        args = TrainingArguments(
+            output_dir=str(tmp_path),
+            report_to="none",
+            save_strategy="no",
+            use_cpu=True,
         )
-        assert out.loss is not None
-        assert torch.isfinite(out.loss)
-        assert out.loss.item() >= 0.0
+        return GliZNetTrainer(model=model, loss_fn=loss_fn, args=args)
+
+    def _inputs(self):
+        reconstruction_mask = LMASK > 0
+        reconstruction_targets = torch.full_like(INPUT_IDS, -100)
+        reconstruction_targets[reconstruction_mask] = INPUT_IDS[reconstruction_mask]
+        return {
+            "input_ids": INPUT_IDS,
+            "attention_mask": ATTN,
+            "lmask": LMASK,
+            "labels": LABELS,
+            "reconstruction_targets": reconstruction_targets,
+            "reconstruction_mask": reconstruction_mask,
+        }
+
+    def test_compute_loss_and_dense_logits(self, tmp_path):
+        trainer = self._make_trainer(tmp_path, reconstruction_max_window=3)
+        assert trainer.label_names == ["labels"]
+        trainer.model.train()
+
+        loss, outputs = trainer.compute_loss(
+            trainer.model, dict(self._inputs()), return_outputs=True
+        )
+        assert torch.isfinite(loss)
+        assert loss.item() >= 0.0
+        assert outputs["logits"].shape == LABELS.shape
+
+        loss.backward()
+        assert any(p.grad is not None for p in trainer.loss_fn.parameters())
+
+        optimizer = trainer.create_optimizer()
+        n_optimizer_params = sum(len(g["params"]) for g in optimizer.param_groups)
+        assert n_optimizer_params == sum(
+            1 for p in trainer.model.parameters() if p.requires_grad
+        )
+
+    def test_compute_loss_requires_loss_fn(self, tmp_path):
+        from transformers import TrainingArguments
+
+        from train_gliznet.trainer import GliZNetTrainer
+
+        model = _make_model()
+        args = TrainingArguments(
+            output_dir=str(tmp_path),
+            report_to="none",
+            save_strategy="no",
+            use_cpu=True,
+        )
+        trainer = GliZNetTrainer(model=model, args=args)
+        with pytest.raises(RuntimeError, match="requires a loss_fn"):
+            trainer.compute_loss(trainer.model, dict(self._inputs()))
