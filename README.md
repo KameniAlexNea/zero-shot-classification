@@ -19,6 +19,14 @@ GliZNet is a generalist and lightweight model for zero-shot sequence classificat
 pip install -e .
 ```
 
+The published library only depends on the model/tokenizer stack (`torch`, `transformers`,
+`sentencepiece`, `safetensors`, `pydantic`). Training dependencies live in the optional
+`train` dependency group:
+
+```bash
+uv sync --group train
+```
+
 ### Basic Usage
 
 ```python
@@ -107,13 +115,16 @@ Train on your own data:
 
 ```bash
 # Single GPU training
-python train_gliznet.py \
+python -m train_gliznet.train \
     --config configs/your_config.yaml \
     --output_dir models/your-model
 
 # Multi-GPU training
 bash train_gliznet.sh
 ```
+
+Training code lives in the `train_gliznet` package, which is kept separate from the
+published `gliznet` model package.
 
 ### Training Data Format
 
@@ -127,21 +138,27 @@ bash train_gliznet.sh
 ]
 ```
 
-See `train_gliznet.py` for detailed training configuration.
+See `train_gliznet/train.py` for detailed training configuration.
 
 ## 📁 Repository Structure
 
 ```
-gliznet/                  # Main model package
-├── model.py             # GliZNet model implementation
+gliznet/                  # Model, tokenizer and inference package
+├── model/               # GliZNet architecture and configuration
 ├── tokenizer.py         # Custom tokenizer with label masking
-├── predictor.py         # Pipeline interface
-├── config.py            # Configuration classes
-└── data.py              # Data loading utilities
+├── predictor.py         # Inference pipeline
+└── export.py            # Inference-only head packaging
 
+train_gliznet/            # Training package (excluded from published distribution)
+├── train.py             # Training entrypoint (`python -m train_gliznet.train`)
+├── losses.py            # Training loss modules
+├── data.py              # Data loading, tokenization and collation
+├── augmentation/        # Text and label augmentations
+├── config/              # Training arguments and extra dataset loaders
+├── metrics.py           # Evaluation metrics
+└── trainer.py           # Custom Trainer with discriminative learning rates
 
-train_gliznet.py        # Training script
-train_gliznet.sh        # Multi-GPU training script
+train_gliznet.sh          # Multi-GPU training script
 ```
 
 ## 🔧 Configuration
