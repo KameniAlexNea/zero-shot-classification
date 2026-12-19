@@ -9,23 +9,11 @@ description = "GliZNet is a generalist and lightweight model for zero-shot seque
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    "accelerate>=1.13.0",
-    "datasets>=4.8.4",
-    "dotenv>=0.9.9",
-    "huggingface-hub>=1.8.0",
-    "llm-output-parser>=0.3.0",
-    "loguru>=0.7.3",
-    "matplotlib>=3.10.8",
-    "networkx>=3.6.1",
-    "nlpaug>=1.1.11",
-    "numpy>=2.4.4",
-    "pandas>=3.0.2",
-    "scikit-learn>=1.8.0",
-    "sentence-transformers>=5.3.0",
+    "pydantic>=2.0.0",
+    "safetensors>=0.4.0",
     "sentencepiece>=0.2.1",
     "torch>=2.6.0",
     "transformers>=5.4.0",
-    "wandb>=0.25.1",
 ]
 
 [tool.pytest.ini_options]
@@ -35,6 +23,7 @@ filterwarnings = [
 
 [tool.setuptools.packages.find]
 include = ["gliznet*"]
+exclude = ["train_gliznet*", "tests*"]
 
 [tool.uv.sources]
 torch = { index = "pytorch" }
@@ -45,6 +34,16 @@ url = "https://download.pytorch.org/whl/cu124"
 explicit = true
 
 [dependency-groups]
+train = [
+    "accelerate>=1.13.0",
+    "datasets>=4.8.4",
+    "loguru>=0.7.3",
+    "nlpaug>=1.1.11",
+    "numpy>=2.4.4",
+    "pyyaml>=6.0.0",
+    "scikit-learn>=1.8.0",
+    "wandb>=0.25.1",
+]
 dev = [
     "pytest>=9.0.3",
     "pytest-cov>=6.0.0",
@@ -53,10 +52,15 @@ dev = [
     "tox-uv>=1.0.0",
 ]
 evaluate = [
+    { include-group = "train" },
     "gliclass>=0.1.14",
     "gradio>=6.14.0",
+    "huggingface-hub>=1.8.0",
     "ipywidgets>=8.1.8",
     "jupyter>=1.1.1",
+    "matplotlib>=3.10.8",
+    "pandas>=3.0.2",
     "peft>=0.19.1",
     "seaborn>=0.13.2",
+    "tqdm>=4.66.0",
 ]
