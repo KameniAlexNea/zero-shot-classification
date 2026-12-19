@@ -13,6 +13,7 @@ tags:
 datasets:
   - alexneakameni/ZSHOT-HARDSET-v2
 metrics:
+  - f1
   - mrr
   - hit_at_k
   - ndcg
@@ -50,6 +51,7 @@ GliZNet encodes text and labels together in one sequence, extracts each label's 
 | Label representation  | `[LAB]` token hidden state                                              |
 | Training precision    | `bfloat16`                                                               |
 | Model type ID         | `gliznet`                                                                |
+| Packages              | `gliznet` (model/tokenizer/inference) · `train_gliznet` (training)      |
 
 ### Architecture Summary
 
@@ -155,25 +157,33 @@ GLiClass variants are the closest published competitors; all encode text and lab
 | Label enrichment      | `LabelContextAttention`: each label attends to peers + their first-pass text evidence (cooperative routing)                 |
 | Text augmentation     | nlpaug pipeline (keyboard typos, OCR typos, char swap/delete, word delete, spelling errors, suffix truncation, case change) |
 | Label augmentation    | `ScenarioAwareSampler`: needle 20%, few_pos 15%, few_neg 10%, balanced 10%, passthrough 45%. Count sampled via triangular distribution biased toward max. |
+| Training entrypoint   | `python -m train_gliznet.train` (`train_gliznet/` package)                                                                    |
 
 ---
 
 ## Tokenizer
 
-`GliZNETTokenizer` wraps the DeBERTa-v3 sentencepiece tokenizer and adds a custom `[LAB]` separator token. The input format is:
+`GliZNETTokenizer` wraps the backbone tokenizer (DeBERTa-v3 SentencePiece or ModernBERT) and adds a custom `[LAB]` separator token. The input format is:
 
 ```
 [CLS] <text> [SEP] <label_1> [LAB] <label_2> [LAB] ... <label_n> [LAB] [PAD]*
 ```
 
-The `lmask` tensor (label mask) assigns 0 to text tokens and unique integers 1…n to each label's tokens, allowing the model to pool each label independently.
+The `lmask` tensor (label mask) assigns 0 to text tokens and unique integers 1…n to each label's tokens, allowing the model to pool each label independently. The sequence budget is configurable (`model_max_length`, 512 in the released configuration).
+
+## Reports
+
+- [Report index](https://github.com/KameniAlexNea/zero-shot-classification/blob/main/reports/README.md)
+- [GliZNet article](https://github.com/KameniAlexNea/zero-shot-classification/blob/main/reports/gliznet_article.md)
+- [Mathematical formulation](https://github.com/KameniAlexNea/zero-shot-classification/blob/main/reports/gliznet_mathematical_formulation.md)
+- [Forward pass](https://github.com/KameniAlexNea/zero-shot-classification/blob/main/reports/forward_pass.md)
 
 ---
 
 ## Limitations
 
 - Trained on synthetic English data; performance on specialized domains (legal, medical) or non-English text may degrade.
-- Best results when all candidate labels fit within 1024 tokens. Very large label sets should be batched.
+- Best results when text and all candidate labels fit within the 512-token sequence budget. Very large label sets should be batched.
 - The model does not produce calibrated probabilities; scores are bilinear compatibility values passed through a sigmoid.
 
 ---
