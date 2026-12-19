@@ -12,8 +12,9 @@ import datasets
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
+from gliznet.tokenizer import GliZNETTokenizer
+
 from .augmentation import AugmentationPipeline, LabelAugmentationPipeline, LabelLimit
-from .tokenizer import GliZNETTokenizer
 from .training_config import LabelName
 
 

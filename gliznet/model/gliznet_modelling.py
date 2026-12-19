@@ -7,7 +7,6 @@ from transformers import AutoConfig, AutoModel, PreTrainedModel
 
 from gliznet.model.aggregator import LabelAggregator
 from gliznet.model.config import GliZNetConfig
-from gliznet.model.losses import GliZNetLoss
 from gliznet.model.outputs import GliZNetOutput
 
 if TYPE_CHECKING:
@@ -50,7 +49,6 @@ class GliZNetForSequenceClassification(GliZNetPreTrainedModel):
         self.backbone: PreTrainedModel = AutoModel.from_config(config.backbone_config)
 
         self.aggregator = LabelAggregator(config)
-        self.loss_fn = GliZNetLoss.from_config(config)
 
         self.post_init()
 
@@ -98,25 +96,11 @@ class GliZNetForSequenceClassification(GliZNetPreTrainedModel):
         model.resize_token_embeddings(len(tokenizer))
         return model
 
-    def _token_embedding_weight(self) -> torch.Tensor | None:
-        """Return the backbone's input embedding matrix, if available.
-
-        The reconstruction loss uses it as a tied output projection, avoiding a
-        large ``V x D`` decoder head.
-        """
-        if not hasattr(self.backbone, "get_input_embeddings"):
-            return None
-        embeddings = self.backbone.get_input_embeddings()
-        return embeddings.weight if embeddings is not None else None
-
     def forward(
         self,
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         lmask: torch.Tensor,
-        labels: torch.Tensor | None = None,
-        reconstruction_targets: torch.Tensor | None = None,
-        reconstruction_mask: torch.Tensor | None = None,
         return_stats: bool = False,
         return_dict: bool = True,
         **_,
@@ -127,11 +111,13 @@ class GliZNetForSequenceClassification(GliZNetPreTrainedModel):
             input_ids: Input token IDs (B, L)
             attention_mask: Attention mask (B, L)
             lmask: Label mask, >0 for label tokens (B, L)
-            labels: Ground truth labels (B, MaxLabels), -100 for padding
-            return_dict: Whether to return a dict or tuple
+            return_stats: Also return per-span indices/embeddings and backbone
+                hidden states (needed by the training losses).
+            return_dict: Whether to return a GliZNetOutput or tuple
+                ``(logits, batch_indices, label_ids)``.
 
         Returns:
-            GliZNetOutput or tuple of (loss, logits, batch_indices, label_ids)
+            GliZNetOutput or tuple of (logits, batch_indices, label_ids)
         """
         encoder_outputs = self.backbone(
             input_ids=input_ids,
@@ -148,45 +134,16 @@ class GliZNetForSequenceClassification(GliZNetPreTrainedModel):
             text_embeddings,
         ) = self.aggregator(hidden_states, lmask, input_ids, attention_mask)
 
-        loss = None
-        output_logits = logits  # sparse (N_spans, 1) for inference
-
-        if labels is not None:
-            loss_dict = self.loss_fn(
-                logits=logits,
-                labels=labels,
-                batch_indices=batch_indices,
-                label_ids=label_ids,
-                label_embeddings=label_embeddings,
-                text_embeddings=text_embeddings,
-                hidden_states=hidden_states,
-                attention_mask=attention_mask,
-                reconstruction_targets=reconstruction_targets,
-                reconstruction_mask=reconstruction_mask,
-                token_embedding_weight=self._token_embedding_weight(),
-            )
-            loss = loss_dict["total"]
-            # Reconstruct dense (B, max_labels) logits so the Trainer can all_gather
-            # fixed-shape tensors in DDP eval. Unused positions filled with -100.0.
-            if logits.numel() > 0:
-                batch_size, max_labels = labels.shape
-                output_logits = logits.new_full((batch_size, max_labels), -100.0)
-                col_idx = label_ids - 1  # 1-indexed → 0-indexed
-                in_range = col_idx < max_labels
-                output_logits[batch_indices[in_range], col_idx[in_range]] = (
-                    logits.squeeze(-1)[in_range]
-                )
-
         if not return_dict:
-            return (loss, output_logits, batch_indices, label_ids)
+            return (logits, batch_indices, label_ids)
 
         return GliZNetOutput(
-            loss=loss,
-            logits=output_logits,
+            logits=logits,
             batch_indices=batch_indices if return_stats else None,
             label_ids=label_ids if return_stats else None,
             label_embeddings=label_embeddings if return_stats else None,
             text_embeddings=text_embeddings if return_stats else None,
+            hidden_states=hidden_states if return_stats else None,
         )
 
     @torch.inference_mode()

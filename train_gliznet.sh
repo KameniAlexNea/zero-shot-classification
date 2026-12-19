@@ -26,7 +26,7 @@ MODEL_PATH="microsoft/deberta-v3-small"
 # so batch 16 x 512 exceeds a 6 GiB card without it. With it, peak memory is
 # flat in batch/length and dominated by weights + optimizer states.
 
-nohup accelerate launch train_gliznet.py \
+nohup accelerate launch -m train_gliznet.train \
     \
     `# Model Configuration` \
     --model_name "${MODEL_PATH}" \
@@ -57,7 +57,7 @@ nohup accelerate launch train_gliznet.py \
     --max_extended_ds_size 0 \
     --use_additional_datasets \
     --text_augmentation True \
-    --augmentation_config gliznet/config/augmentation_config.yaml \
+    --augmentation_config train_gliznet/config/augmentation_config.yaml \
     `# Tokenizer Configuration` \
     --use_fast_tokenizer \
     --model_max_length 512 \

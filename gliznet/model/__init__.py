@@ -6,11 +6,6 @@ from gliznet.model.gliznet_modelling import (
     GliZNetForSequenceClassification,
     GliZNetPreTrainedModel,
 )
-from gliznet.model.losses import (
-    BoundaryWindowReconstructionHead,
-    GliZNetLoss,
-    LabelReconstructionLoss,
-)
 from gliznet.model.outputs import GliZNetOutput
 
 # Register with HuggingFace Auto* classes so that
@@ -21,12 +16,9 @@ AutoConfig.register("gliznet", GliZNetConfig)
 AutoModel.register(GliZNetConfig, GliZNetForSequenceClassification)
 
 __all__ = [
-    "BoundaryWindowReconstructionHead",
     "GliZNetConfig",
     "GliZNetForSequenceClassification",
-    "GliZNetLoss",
     "GliZNetOutput",
     "GliZNetPreTrainedModel",
     "LabelAggregator",
-    "LabelReconstructionLoss",
 ]

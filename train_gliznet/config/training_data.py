@@ -14,7 +14,7 @@ from typing import Any
 
 import datasets
 
-from gliznet.training_config import LabelName
+from train_gliznet.training_config import LabelName
 
 selected_columns = ["text", LabelName.ltext, LabelName.lint]
 

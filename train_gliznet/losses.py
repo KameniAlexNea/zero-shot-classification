@@ -1,18 +1,81 @@
 import logging
+from dataclasses import dataclass, field
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-from gliznet.model.config import GliZNetConfig
-
 logger = logging.getLogger(__name__)
+
+DEFAULT_LOSSES = ["softmax", "repulsion", "focal", "alignment", "reconstruction"]
+
+
+@dataclass
+class GliZNetLossConfig:
+    """Training-time loss configuration, independent of the GliZNet model config."""
+
+    hidden_size: int
+    max_labels: int = 20
+    losses: list[str] = field(default_factory=lambda: list(DEFAULT_LOSSES))
+    supcon_loss_weight: float = 1.0
+    focal_loss_weight: float = 1.0
+    focal_gamma: float = 2.0
+    # One-vs-negatives margin: negatives are shifted up by this value before logsumexp,
+    # forcing the model to maintain a gap of at least `m` between positive and negative logits.
+    supcon_margin: float = 0.0
+    label_repulsion_weight: float = 0.0
+    alignment_loss_weight: float = 0.0
+    label_reconstruction_weight: float = 0.003
+    reconstruction_min_window: int = 3
+    reconstruction_max_window: int = 12
+    reconstruction_max_targets: int = 256
+    reconstruction_dropout: float = 0.1
+    reconstruction_detach_embeddings: bool = True
+    reconstruction_chunk_size: int = 256
+
+    def __post_init__(self):
+        if self.hidden_size <= 0:
+            raise ValueError("hidden_size must be a positive integer")
+        if self.max_labels <= 0:
+            raise ValueError("max_labels must be a positive integer")
+        if self.reconstruction_min_window < 3:
+            raise ValueError("reconstruction_min_window must be at least 3")
+        if self.reconstruction_max_window < self.reconstruction_min_window:
+            raise ValueError(
+                "reconstruction_max_window must be >= reconstruction_min_window"
+            )
+        if self.reconstruction_max_targets < 0:
+            raise ValueError("reconstruction_max_targets must be >= 0")
+        if self.reconstruction_chunk_size <= 0:
+            raise ValueError("reconstruction_chunk_size must be a positive integer")
+
+    @classmethod
+    def from_args(cls, args, hidden_size: int) -> "GliZNetLossConfig":
+        """Build from training ``ModelArgs`` and the model's hidden size."""
+        return cls(
+            hidden_size=hidden_size,
+            max_labels=args.max_labels,
+            losses=list(args.losses),
+            supcon_loss_weight=args.supcon_loss_weight,
+            focal_loss_weight=args.focal_loss_weight,
+            focal_gamma=args.focal_gamma,
+            supcon_margin=args.supcon_margin,
+            label_repulsion_weight=args.label_repulsion_weight,
+            alignment_loss_weight=args.alignment_loss_weight,
+            label_reconstruction_weight=args.label_reconstruction_weight,
+            reconstruction_min_window=args.reconstruction_min_window,
+            reconstruction_max_window=args.reconstruction_max_window,
+            reconstruction_max_targets=args.reconstruction_max_targets,
+            reconstruction_dropout=args.reconstruction_dropout,
+            reconstruction_detach_embeddings=args.reconstruction_detach_embeddings,
+            reconstruction_chunk_size=args.reconstruction_chunk_size,
+        )
 
 
 class SoftmaxLoss(nn.Module):
     """One-vs-negatives softmax loss with optional additive margin."""
 
-    def __init__(self, config: GliZNetConfig):
+    def __init__(self, config: GliZNetLossConfig):
         super().__init__()
         self.margin = config.supcon_margin
 
@@ -72,7 +135,7 @@ class RepulsionLoss(nn.Module):
     Regularization for Self-Supervised Learning", ICLR 2022.
     """
 
-    def __init__(self, config: GliZNetConfig):
+    def __init__(self, config: GliZNetLossConfig):
         super().__init__()
         self.variance_target = 0.05
         self.eps = 1e-4
@@ -166,7 +229,7 @@ class FocalLoss(nn.Module):
        hard-example mining.
     """
 
-    def __init__(self, config: GliZNetConfig):
+    def __init__(self, config: GliZNetLossConfig):
         super().__init__()
         self.gamma = config.focal_gamma
 
@@ -233,7 +296,7 @@ class AlignmentLoss(nn.Module):
     cos < margin and receive reduced weight to avoid fighting the bilinear head.
     """
 
-    def __init__(self, config: GliZNetConfig):
+    def __init__(self, config: GliZNetLossConfig):
         super().__init__()
         self.margin = 0.2
         self.weight_pos = 1.0
@@ -312,14 +375,9 @@ class LabelReconstructionLoss(nn.Module):
     and by decoding them in chunks of ``reconstruction_chunk_size``.
     """
 
-    def __init__(self, config: GliZNetConfig):
+    def __init__(self, config: GliZNetLossConfig):
         super().__init__()
-        if config.backbone_config is None:
-            raise ValueError(
-                "LabelReconstructionLoss requires config.backbone_config "
-                "(hidden_size) to size the decoder head."
-            )
-        self.hidden_size = config.backbone_config.hidden_size
+        self.hidden_size = config.hidden_size
         self.min_window = config.reconstruction_min_window
         self.max_window = config.reconstruction_max_window
         self.max_targets = config.reconstruction_max_targets
@@ -446,7 +504,7 @@ LOSS_REGISTRY: dict[str, type] = {
 class GliZNetLoss(nn.Module):
     """Orchestrates a configurable set of loss modules.
 
-    Use ``GliZNetLoss.from_config(config)`` to build from a ``GliZNetConfig``.
+    Use ``GliZNetLoss.from_config(config)`` to build from a ``GliZNetLossConfig``.
     Individual loss modules receive all forward kwargs and ignore what they don't need.
     The returned dict contains each loss component (unweighted) plus ``"total"``
     (weighted sum) which callers should use for backpropagation.
@@ -464,7 +522,7 @@ class GliZNetLoss(nn.Module):
         self.max_labels = max_labels
 
     @classmethod
-    def from_config(cls, config: GliZNetConfig) -> "GliZNetLoss":
+    def from_config(cls, config: GliZNetLossConfig) -> "GliZNetLoss":
         weight_map = {
             "softmax": config.supcon_loss_weight,
             "repulsion": config.label_repulsion_weight,
