@@ -22,6 +22,7 @@ from train_gliznet.config.training_data import additional_datasets
 from train_gliznet.data import add_tokenized_function, collate_fn, load_dataset
 from train_gliznet.losses import GliZNetLoss, GliZNetLossConfig
 from train_gliznet.metrics import compute_metrics
+from train_gliznet.predictive import PredictiveArgs, PredictiveModule
 from train_gliznet.trainer import GliZNetTrainer
 from train_gliznet.training_config import GliZNetDataConfig
 
@@ -117,9 +118,11 @@ def seed_everything(seed: int = 42):
 def main():
     logger.info(f"Starting GliZNet training process (PID: {os.getpid()})")
 
-    parser = HfArgumentParser((ModelArgs, TrainingArguments))
-    args: tuple[ModelArgs, TrainingArguments] = parser.parse_args_into_dataclasses()
-    model_args, training_args = args
+    parser = HfArgumentParser((ModelArgs, TrainingArguments, PredictiveArgs))
+    args: tuple[ModelArgs, TrainingArguments, PredictiveArgs] = (
+        parser.parse_args_into_dataclasses()
+    )
+    model_args, training_args, predictive_args = args
 
     # Set random seeds for reproducibility
     seed_everything(training_args.data_seed)
@@ -141,6 +144,12 @@ def main():
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Model parameters: {model.num_parameters():,}")
+
+    predictive_config = predictive_args.to_config(
+        hidden_size=model.config.backbone_config.hidden_size
+    )
+    if predictive_config is not None:
+        logger.info(f"Predictive JEPA config: {predictive_config}")
 
     # Create data configuration
     data_config = GliZNetDataConfig(
@@ -236,6 +245,7 @@ def main():
         mask_token_id=(tokenizer.mask_token_id if reconstruction_enabled else None),
         reconstruction_corruption_rate=model_args.reconstruction_corruption_rate,
         vocab_size=len(tokenizer.tokenizer),
+        predictive_config=predictive_config,
     )
 
     val_dataset = add_tokenized_function(
@@ -285,9 +295,17 @@ def main():
     loss_fn = GliZNetLoss.from_config(loss_config)
     logger.info(f"Loss config: {loss_config}")
 
+    predictive_module = None
+    if predictive_config is not None:
+        predictive_module = PredictiveModule(
+            online_backbone=model.backbone, config=predictive_config
+        )
+        logger.info("Predictive JEPA branch enabled (training-only).")
+
     trainer = GliZNetTrainer(
         model=model,
         loss_fn=loss_fn,
+        predictive=predictive_module,
         processing_class=tokenizer.tokenizer,
         args=training_args,
         train_dataset=train_dataset,

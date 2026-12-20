@@ -11,6 +11,8 @@ classifier learning rates.
 import torch
 from transformers import Trainer
 
+from train_gliznet.predictive import PREDICTIVE_KEYS, PredictiveEMACallback
+
 HEAD_LR_MULTIPLIER = 10.0
 """Head parameters get `lr * HEAD_LR_MULTIPLIER`."""
 
@@ -24,7 +26,13 @@ class GliZNetTrainer(Trainer):
     and saved alongside the model.
     """
 
-    def __init__(self, *args, loss_fn: torch.nn.Module | None = None, **kwargs):
+    def __init__(
+        self,
+        *args,
+        loss_fn: torch.nn.Module | None = None,
+        predictive: torch.nn.Module | None = None,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         # The pure GliZNet model forward has no `labels` parameter, so Trainer's
         # signature inspection cannot discover it. Tell Trainer that batches carry
@@ -33,10 +41,28 @@ class GliZNetTrainer(Trainer):
             self.label_names = ["labels"]
         if loss_fn is not None:
             self.model.add_module("loss_fn", loss_fn)
+        if predictive is not None:
+            self.model.add_module("predictive", predictive)
+            self.add_callback(PredictiveEMACallback(predictive))
 
     @property
     def loss_fn(self) -> torch.nn.Module | None:
         return getattr(self.model, "loss_fn", None)
+
+    @property
+    def predictive(self) -> torch.nn.Module | None:
+        return getattr(self.model, "predictive", None)
+
+    def _predictive_active(self, predictive: torch.nn.Module) -> bool:
+        config = getattr(predictive, "config", None)
+        fraction = getattr(config, "batch_fraction", 1.0)
+        if fraction >= 1.0:
+            return True
+        if fraction <= 0.0:
+            return False
+        period = max(round(1.0 / fraction), 1)
+        global_step = getattr(getattr(self, "state", None), "global_step", 0) or 0
+        return global_step % period == 0
 
     def compute_loss(
         self, model, inputs, return_outputs=False, num_items_in_batch=None
@@ -44,6 +70,7 @@ class GliZNetTrainer(Trainer):
         labels = inputs.pop("labels", None)
         reconstruction_targets = inputs.pop("reconstruction_targets", None)
         reconstruction_mask = inputs.pop("reconstruction_mask", None)
+        predictive_inputs = {key: inputs.pop(key, None) for key in PREDICTIVE_KEYS}
         attention_mask = inputs["attention_mask"]
 
         outputs = model(
@@ -78,6 +105,17 @@ class GliZNetTrainer(Trainer):
             token_embedding_weight=token_embedding_weight,
         )
         loss = loss_dict["total"]
+
+        predictive = getattr(unwrapped, "predictive", None)
+        has_predictive_inputs = all(v is not None for v in predictive_inputs.values())
+        if predictive is not None and has_predictive_inputs:
+            if self._predictive_active(predictive):
+                predictive_losses = predictive(
+                    online_backbone=unwrapped.backbone, **predictive_inputs
+                )
+                loss = loss + predictive_losses["total"]
+            else:
+                loss = loss + predictive.zero_loss()
 
         if not return_outputs:
             return loss
