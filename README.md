@@ -140,6 +140,31 @@ published `gliznet` model package.
 
 See `train_gliznet/train.py` for detailed training configuration.
 
+### Predictive (JEPA) Branch
+
+GliZNet supports an optional, training-only predictive representation branch:
+a text-only context encoder predicts the latent representation of hidden
+sentence/token spans using an EMA target encoder and a small Transformer
+predictor. The predictor and target encoder are discarded after training, so
+inference cost and architecture are unchanged.
+
+```bash
+python -m train_gliznet.train \
+    --jepa_enabled \
+    --jepa_mask_unit sentence \
+    --jepa_mask_ratio 0.35 \
+    --jepa_loss_weight 0.2 \
+    --jepa_batch_fraction 0.25
+
+# Or use the ready-to-run multi-GPU script
+bash train_gliznet_jepa.sh
+```
+
+See `train_gliznet/predictive/` for masking, the EMA target encoder, predictor,
+objectives, collator, and trainer callback. On skipped `jepa_batch_fraction`
+steps, the predictive module still adds a differentiable zero-loss graph that
+touches its trainable parameters, keeping them visible to DDP.
+
 ## 📁 Repository Structure
 
 ```
@@ -154,11 +179,13 @@ train_gliznet/            # Training package (excluded from published distributi
 ├── losses.py            # Training loss modules
 ├── data.py              # Data loading, tokenization and collation
 ├── augmentation/        # Text and label augmentations
+├── predictive/          # Training-only JEPA branch (masking, EMA, predictor, losses)
 ├── config/              # Training arguments and extra dataset loaders
 ├── metrics.py           # Evaluation metrics
 └── trainer.py           # Custom Trainer with discriminative learning rates
 
 train_gliznet.sh          # Multi-GPU training script
+train_gliznet_jepa.sh     # Multi-GPU training script with the JEPA branch enabled
 ```
 
 ## 🔧 Configuration
