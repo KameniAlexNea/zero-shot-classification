@@ -171,21 +171,33 @@ config = GliZNetConfig(
     projected_dim=None,              # None = no projection
     similarity_metric="cosine",      # "cosine", "dot", "bilinear"
     use_projection_layernorm=False,  # LayerNorm after projection
-    
-    # Training losses (configurable via --losses flag)
+)
+```
+
+Training losses are configured separately in the training package, either via
+`train_gliznet/config/args.py` CLI flags or directly with `GliZNetLossConfig`:
+
+```python
+from train_gliznet.losses import GliZNetLossConfig
+
+loss_config = GliZNetLossConfig(
+    hidden_size=768,                 # Backbone hidden size
     losses=["softmax", "repulsion", "focal", "alignment", "reconstruction"],
     supcon_loss_weight=0.8,          # One-vs-negatives softmax
     focal_loss_weight=1.2,           # Scenario-adaptive focal
     label_repulsion_weight=0.4,      # VICReg-style label decorrelation
     alignment_loss_weight=0.2,       # Cosine alignment regularization
     label_reconstruction_weight=0.003,  # Boundary-window label reconstruction (paper λ)
-    reconstruction_corruption_rate=0.3, # 80/10/10 label-token corruption
     reconstruction_max_targets=256,     # Bounds the V x M projection memory
     reconstruction_chunk_size=256,      # Rows projected per chunk
     supcon_margin=0.25,              # Additive margin for softmax
     focal_gamma=1.85,                # Focal loss gamma
 )
 ```
+
+Label reconstruction also requires a mask-token-capable tokenizer and a positive
+corruption rate (`--reconstruction_corruption_rate`, e.g. `0.3` for 80/10/10
+label-token corruption).
 
 ## 🤝 Citation
 

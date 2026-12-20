@@ -197,10 +197,14 @@ def main():
     # applied in add_tokenized_function for the training split only.
     logger.info("Tokenizing datasets...")
 
-    if model_args.label_reconstruction_weight > 0:
+    reconstruction_enabled = (
+        "reconstruction" in model_args.losses
+        and model_args.label_reconstruction_weight > 0
+    )
+    if reconstruction_enabled:
         if tokenizer.mask_token_id is None:
             raise ValueError(
-                "label_reconstruction_weight > 0 requires a tokenizer with a mask token."
+                "Label reconstruction requires a tokenizer with a mask token."
             )
         if model_args.reconstruction_corruption_rate <= 0:
             raise ValueError(
@@ -229,12 +233,7 @@ def main():
         as_transform=True,
         augmentation_pipeline=aug_pipeline,
         label_augmentation_pipeline=train_label_pipeline,
-        mask_token_id=(
-            tokenizer.mask_token_id
-            if model_args.label_reconstruction_weight > 0
-            and model_args.reconstruction_corruption_rate > 0
-            else None
-        ),
+        mask_token_id=(tokenizer.mask_token_id if reconstruction_enabled else None),
         reconstruction_corruption_rate=model_args.reconstruction_corruption_rate,
         vocab_size=len(tokenizer.tokenizer),
     )
