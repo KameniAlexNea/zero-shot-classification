@@ -1,5 +1,4 @@
 from dataclasses import dataclass, field
-from typing import List
 
 
 @dataclass
@@ -43,6 +42,54 @@ class ModelArgs:
             "help": "Weight for cosine alignment loss between text and label embeddings"
         },
     )
+    label_reconstruction_weight: float = field(
+        default=0.003,
+        metadata={
+            "help": "Weight for boundary-window label reconstruction "
+            "(training-only decoder head). Paper: 0.003; 0.0 disables it."
+        },
+    )
+    reconstruction_corruption_rate: float = field(
+        default=0.3,
+        metadata={
+            "help": "Fraction of label tokens corrupted in the input "
+            "(80%% [MASK], 10%% random, 10%% unchanged)"
+        },
+    )
+    reconstruction_min_window: int = field(
+        default=3,
+        metadata={"help": "Minimum boundary-window width (paper: 3)"},
+    )
+    reconstruction_max_window: int = field(
+        default=12,
+        metadata={"help": "Maximum boundary-window width (paper: 12)"},
+    )
+    reconstruction_max_targets: int = field(
+        default=256,
+        metadata={
+            "help": "Maximum label tokens reconstructed per batch (0 = no cap). "
+            "Bounds the V x M vocabulary projection: 2*V*M bytes are retained "
+            "until backward."
+        },
+    )
+    reconstruction_dropout: float = field(
+        default=0.1,
+        metadata={"help": "Dropout applied inside the reconstruction decoder"},
+    )
+    reconstruction_detach_embeddings: bool = field(
+        default=True,
+        metadata={
+            "help": "Detach the backbone token embeddings in the reconstruction "
+            "decoder to avoid tug-of-war with the main objective"
+        },
+    )
+    reconstruction_chunk_size: int = field(
+        default=256,
+        metadata={
+            "help": "Label-token positions decoded per chunk (peak-memory control). "
+            "Each chunk allocates V*chunk_size elements."
+        },
+    )
 
     supcon_margin: float = field(
         default=0.0,
@@ -62,10 +109,11 @@ class ModelArgs:
         },
     )
 
-    losses: List[str] = field(
-        default_factory=lambda: ["softmax", "repulsion", "focal"],
+    losses: list[str] = field(
+        default_factory=lambda: ["softmax", "repulsion", "focal", "reconstruction"],
         metadata={
-            "help": "Active loss modules. Any subset of: softmax, repulsion, focal"
+            "help": "Active loss modules. Any subset of: softmax, repulsion, focal, "
+            "alignment, reconstruction"
         },
     )
 

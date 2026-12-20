@@ -1,19 +1,81 @@
 import logging
-from typing import Dict
+from dataclasses import dataclass, field
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-
-from gliznet.model.config import GliZNetConfig
+from torch import nn
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_LOSSES = ["softmax", "repulsion", "focal", "alignment", "reconstruction"]
+
+
+@dataclass
+class GliZNetLossConfig:
+    """Training-time loss configuration, independent of the GliZNet model config."""
+
+    hidden_size: int
+    max_labels: int = 20
+    losses: list[str] = field(default_factory=lambda: list(DEFAULT_LOSSES))
+    supcon_loss_weight: float = 1.0
+    focal_loss_weight: float = 1.0
+    focal_gamma: float = 2.0
+    # One-vs-negatives margin: negatives are shifted up by this value before logsumexp,
+    # forcing the model to maintain a gap of at least `m` between positive and negative logits.
+    supcon_margin: float = 0.0
+    label_repulsion_weight: float = 0.0
+    alignment_loss_weight: float = 0.0
+    label_reconstruction_weight: float = 0.003
+    reconstruction_min_window: int = 3
+    reconstruction_max_window: int = 12
+    reconstruction_max_targets: int = 256
+    reconstruction_dropout: float = 0.1
+    reconstruction_detach_embeddings: bool = True
+    reconstruction_chunk_size: int = 256
+
+    def __post_init__(self):
+        if self.hidden_size <= 0:
+            raise ValueError("hidden_size must be a positive integer")
+        if self.max_labels <= 0:
+            raise ValueError("max_labels must be a positive integer")
+        if self.reconstruction_min_window < 3:
+            raise ValueError("reconstruction_min_window must be at least 3")
+        if self.reconstruction_max_window < self.reconstruction_min_window:
+            raise ValueError(
+                "reconstruction_max_window must be >= reconstruction_min_window"
+            )
+        if self.reconstruction_max_targets < 0:
+            raise ValueError("reconstruction_max_targets must be >= 0")
+        if self.reconstruction_chunk_size <= 0:
+            raise ValueError("reconstruction_chunk_size must be a positive integer")
+
+    @classmethod
+    def from_args(cls, args, hidden_size: int) -> "GliZNetLossConfig":
+        """Build from training ``ModelArgs`` and the model's hidden size."""
+        return cls(
+            hidden_size=hidden_size,
+            max_labels=args.max_labels,
+            losses=list(args.losses),
+            supcon_loss_weight=args.supcon_loss_weight,
+            focal_loss_weight=args.focal_loss_weight,
+            focal_gamma=args.focal_gamma,
+            supcon_margin=args.supcon_margin,
+            label_repulsion_weight=args.label_repulsion_weight,
+            alignment_loss_weight=args.alignment_loss_weight,
+            label_reconstruction_weight=args.label_reconstruction_weight,
+            reconstruction_min_window=args.reconstruction_min_window,
+            reconstruction_max_window=args.reconstruction_max_window,
+            reconstruction_max_targets=args.reconstruction_max_targets,
+            reconstruction_dropout=args.reconstruction_dropout,
+            reconstruction_detach_embeddings=args.reconstruction_detach_embeddings,
+            reconstruction_chunk_size=args.reconstruction_chunk_size,
+        )
 
 
 class SoftmaxLoss(nn.Module):
     """One-vs-negatives softmax loss with optional additive margin."""
 
-    def __init__(self, config: GliZNetConfig):
+    def __init__(self, config: GliZNetLossConfig):
         super().__init__()
         self.margin = config.supcon_margin
 
@@ -73,7 +135,7 @@ class RepulsionLoss(nn.Module):
     Regularization for Self-Supervised Learning", ICLR 2022.
     """
 
-    def __init__(self, config: GliZNetConfig):
+    def __init__(self, config: GliZNetLossConfig):
         super().__init__()
         self.variance_target = 0.05
         self.eps = 1e-4
@@ -167,7 +229,7 @@ class FocalLoss(nn.Module):
        hard-example mining.
     """
 
-    def __init__(self, config: GliZNetConfig):
+    def __init__(self, config: GliZNetLossConfig):
         super().__init__()
         self.gamma = config.focal_gamma
 
@@ -234,7 +296,7 @@ class AlignmentLoss(nn.Module):
     cos < margin and receive reduced weight to avoid fighting the bilinear head.
     """
 
-    def __init__(self, config: GliZNetConfig):
+    def __init__(self, config: GliZNetLossConfig):
         super().__init__()
         self.margin = 0.2
         self.weight_pos = 1.0
@@ -271,18 +333,178 @@ class AlignmentLoss(nn.Module):
         return (loss * weights).mean()
 
 
-LOSS_REGISTRY: Dict[str, type] = {
+class BoundaryWindowReconstructionHead(nn.Module):
+    """Decode an interpolated boundary state into a token state (paper §3.4).
+
+    The paper's auxiliary head is a small FFN ``d -> 4d -> d`` applied to a
+    LayerNorm-ed interpolation of two boundary states. The output is projected
+    onto the backbone's token embedding matrix by the loss, so this head adds
+    only ``O(D^2)`` parameters.
+    """
+
+    def __init__(self, hidden_size: int, dropout: float = 0.1):
+        super().__init__()
+        self.norm = nn.LayerNorm(hidden_size)
+        self.decoder = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(hidden_size, 4 * hidden_size),
+            nn.GELU(),
+            nn.Linear(4 * hidden_size, hidden_size),
+        )
+
+    def forward(self, boundary_states: torch.Tensor) -> torch.Tensor:
+        return self.decoder(self.norm(boundary_states))
+
+
+class LabelReconstructionLoss(nn.Module):
+    """Boundary-window reconstruction, adapted from ModernELECTRA §3.4.
+
+    Every label token is reconstructed from the two boundary hidden states of a
+    randomly sampled window that strictly contains it. The relative position of
+    the target inside the window linearly interpolates the boundary states:
+
+        b_i = LN((1 - alpha_i) * h_l + alpha_i * h_r)
+
+    ``b_i`` is decoded by a small FFN and projected onto the backbone's token
+    embedding matrix. The target is always the clean label token, stored by the
+    data pipeline before corruption; the target's own hidden state is never
+    used. The auxiliary head is training-only and is discarded afterwards.
+
+    Memory note: the vocabulary projection is the dominant cost. It is bounded
+    by sampling at most ``reconstruction_max_targets`` label tokens per batch
+    and by decoding them in chunks of ``reconstruction_chunk_size``.
+    """
+
+    def __init__(self, config: GliZNetLossConfig):
+        super().__init__()
+        self.hidden_size = config.hidden_size
+        self.min_window = config.reconstruction_min_window
+        self.max_window = config.reconstruction_max_window
+        self.max_targets = config.reconstruction_max_targets
+        self.detach_embeddings = config.reconstruction_detach_embeddings
+        self.chunk_size = config.reconstruction_chunk_size
+        self.head = BoundaryWindowReconstructionHead(
+            self.hidden_size, dropout=config.reconstruction_dropout
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        reconstruction_mask: torch.Tensor | None = None,
+        reconstruction_targets: torch.Tensor | None = None,
+        token_embedding_weight: torch.Tensor | None = None,
+        **_,
+    ) -> torch.Tensor:
+        if hidden_states is None:
+            return torch.zeros(())
+        zero = hidden_states.new_zeros(())
+        if (
+            attention_mask is None
+            or reconstruction_mask is None
+            or reconstruction_targets is None
+            or token_embedding_weight is None
+        ):
+            return zero
+
+        batch_idx, target_pos = torch.nonzero(reconstruction_mask, as_tuple=True)
+        if batch_idx.numel() == 0:
+            return zero
+
+        targets = reconstruction_targets[batch_idx, target_pos]
+        valid_target = targets != -100
+        if not valid_target.any():
+            return zero
+
+        batch_idx = batch_idx[valid_target]
+        target_pos = target_pos[valid_target]
+        targets = targets[valid_target]
+
+        device = hidden_states.device
+        seq_len = hidden_states.shape[1]
+        num_targets = targets.numel()
+
+        # The projection to the full vocabulary costs 2 * V * num_targets bytes
+        # and autograd retains it until backward, so peak memory grows with the
+        # number of label tokens in the batch. Sampling a fixed-size subset
+        # bounds that cost; the resulting loss is an unbiased estimate of the
+        # mean over all label tokens.
+        if 0 < self.max_targets < num_targets:
+            select = torch.randperm(num_targets, device=device)[: self.max_targets]
+            batch_idx = batch_idx[select]
+            target_pos = target_pos[select]
+            targets = targets[select]
+            num_targets = targets.numel()
+
+        # Paper: w in [w_min, w_max], l in {i-w+2, ..., i-1}, r = l+w-1.
+        widths = torch.randint(
+            self.min_window, self.max_window + 1, (num_targets,), device=device
+        )
+        max_offset = widths - 2
+        offsets = (
+            1
+            + torch.floor(
+                torch.rand(num_targets, device=device) * max_offset.float()
+            ).long()
+        )
+        left = target_pos - offsets
+        right = left + widths - 1
+
+        valid = (left >= 0) & (right < seq_len)
+        left_safe = left.clamp(min=0)
+        right_safe = right.clamp(max=seq_len - 1)
+        valid = valid & (
+            attention_mask[batch_idx, left_safe].bool()
+            & attention_mask[batch_idx, right_safe].bool()
+        )
+        if not valid.any():
+            return zero
+
+        batch_idx = batch_idx[valid]
+        target_pos = target_pos[valid]
+        left = left[valid]
+        right = right[valid]
+        widths = widths[valid]
+        targets = targets[valid]
+
+        h_left = hidden_states[batch_idx, left]
+        h_right = hidden_states[batch_idx, right]
+        alpha = (target_pos - left).to(hidden_states.dtype) / (widths - 1).to(
+            hidden_states.dtype
+        )
+        boundary = (1.0 - alpha).unsqueeze(-1) * h_left + alpha.unsqueeze(-1) * h_right
+
+        decoded = self.head(boundary)  # (M, D)
+        weight = (
+            token_embedding_weight.detach()
+            if self.detach_embeddings
+            else token_embedding_weight
+        )
+
+        total_loss = decoded.new_zeros(())
+        for start in range(0, decoded.shape[0], self.chunk_size):
+            logits = F.linear(decoded[start : start + self.chunk_size], weight)
+            total_loss = total_loss + F.cross_entropy(
+                logits,
+                targets[start : start + self.chunk_size],
+                reduction="sum",
+            )
+        return total_loss / targets.numel()
+
+
+LOSS_REGISTRY: dict[str, type] = {
     "softmax": SoftmaxLoss,
     "repulsion": RepulsionLoss,
     "focal": FocalLoss,
     "alignment": AlignmentLoss,
+    "reconstruction": LabelReconstructionLoss,
 }
 
 
 class GliZNetLoss(nn.Module):
     """Orchestrates a configurable set of loss modules.
 
-    Use ``GliZNetLoss.from_config(config)`` to build from a ``GliZNetConfig``.
+    Use ``GliZNetLoss.from_config(config)`` to build from a ``GliZNetLossConfig``.
     Individual loss modules receive all forward kwargs and ignore what they don't need.
     The returned dict contains each loss component (unweighted) plus ``"total"``
     (weighted sum) which callers should use for backpropagation.
@@ -291,7 +513,7 @@ class GliZNetLoss(nn.Module):
     def __init__(
         self,
         losses: nn.ModuleDict,
-        weights: Dict[str, float],
+        weights: dict[str, float],
         max_labels: int = 20,
     ):
         super().__init__()
@@ -300,14 +522,15 @@ class GliZNetLoss(nn.Module):
         self.max_labels = max_labels
 
     @classmethod
-    def from_config(cls, config: GliZNetConfig) -> "GliZNetLoss":
+    def from_config(cls, config: GliZNetLossConfig) -> "GliZNetLoss":
         weight_map = {
             "softmax": config.supcon_loss_weight,
             "repulsion": config.label_repulsion_weight,
             "focal": config.focal_loss_weight,
             "alignment": config.alignment_loss_weight,
+            "reconstruction": config.label_reconstruction_weight,
         }
-        modules: Dict[str, nn.Module] = {}
+        modules: dict[str, nn.Module] = {}
         for name in config.losses:
             if name not in LOSS_REGISTRY:
                 raise ValueError(
@@ -325,8 +548,13 @@ class GliZNetLoss(nn.Module):
         label_ids: torch.Tensor,
         label_embeddings: torch.Tensor,
         text_embeddings: torch.Tensor = None,
-    ) -> Dict[str, torch.Tensor]:
-        result: Dict[str, torch.Tensor] = {}
+        hidden_states: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        reconstruction_targets: torch.Tensor | None = None,
+        reconstruction_mask: torch.Tensor | None = None,
+        token_embedding_weight: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        result: dict[str, torch.Tensor] = {}
 
         if logits.numel() == 0:
             zero = logits.new_zeros(1, requires_grad=True).squeeze()
@@ -365,6 +593,11 @@ class GliZNetLoss(nn.Module):
             "text_embeddings": text_embeddings,
             "label_ids": label_ids,
             "batch_indices": batch_indices,
+            "hidden_states": hidden_states,
+            "attention_mask": attention_mask,
+            "reconstruction_targets": reconstruction_targets,
+            "reconstruction_mask": reconstruction_mask,
+            "token_embedding_weight": token_embedding_weight,
         }
 
         total = logits.new_zeros(1).squeeze()

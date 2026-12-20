@@ -19,6 +19,14 @@ GliZNet is a generalist and lightweight model for zero-shot sequence classificat
 pip install -e .
 ```
 
+The published library only depends on the model/tokenizer stack (`torch`, `transformers`,
+`sentencepiece`, `safetensors`, `pydantic`). Training dependencies live in the optional
+`train` dependency group:
+
+```bash
+uv sync --group train
+```
+
 ### Basic Usage
 
 ```python
@@ -107,13 +115,16 @@ Train on your own data:
 
 ```bash
 # Single GPU training
-python train_gliznet.py \
+python -m train_gliznet.train \
     --config configs/your_config.yaml \
     --output_dir models/your-model
 
 # Multi-GPU training
 bash train_gliznet.sh
 ```
+
+Training code lives in the `train_gliznet` package, which is kept separate from the
+published `gliznet` model package.
 
 ### Training Data Format
 
@@ -127,21 +138,27 @@ bash train_gliznet.sh
 ]
 ```
 
-See `train_gliznet.py` for detailed training configuration.
+See `train_gliznet/train.py` for detailed training configuration.
 
 ## 📁 Repository Structure
 
 ```
-gliznet/                  # Main model package
-├── model.py             # GliZNet model implementation
+gliznet/                  # Model, tokenizer and inference package
+├── model/               # GliZNet architecture and configuration
 ├── tokenizer.py         # Custom tokenizer with label masking
-├── predictor.py         # Pipeline interface
-├── config.py            # Configuration classes
-└── data.py              # Data loading utilities
+├── predictor.py         # Inference pipeline
+└── export.py            # Inference-only head packaging
 
+train_gliznet/            # Training package (excluded from published distribution)
+├── train.py             # Training entrypoint (`python -m train_gliznet.train`)
+├── losses.py            # Training loss modules
+├── data.py              # Data loading, tokenization and collation
+├── augmentation/        # Text and label augmentations
+├── config/              # Training arguments and extra dataset loaders
+├── metrics.py           # Evaluation metrics
+└── trainer.py           # Custom Trainer with discriminative learning rates
 
-train_gliznet.py        # Training script
-train_gliznet.sh        # Multi-GPU training script
+train_gliznet.sh          # Multi-GPU training script
 ```
 
 ## 🔧 Configuration
@@ -154,17 +171,33 @@ config = GliZNetConfig(
     projected_dim=None,              # None = no projection
     similarity_metric="cosine",      # "cosine", "dot", "bilinear"
     use_projection_layernorm=False,  # LayerNorm after projection
-    
-    # Training losses (configurable via --losses flag)
-    losses=["softmax", "repulsion", "focal", "alignment"],
+)
+```
+
+Training losses are configured separately in the training package, either via
+`train_gliznet/config/args.py` CLI flags or directly with `GliZNetLossConfig`:
+
+```python
+from train_gliznet.losses import GliZNetLossConfig
+
+loss_config = GliZNetLossConfig(
+    hidden_size=768,                 # Backbone hidden size
+    losses=["softmax", "repulsion", "focal", "alignment", "reconstruction"],
     supcon_loss_weight=0.8,          # One-vs-negatives softmax
     focal_loss_weight=1.2,           # Scenario-adaptive focal
     label_repulsion_weight=0.4,      # VICReg-style label decorrelation
     alignment_loss_weight=0.2,       # Cosine alignment regularization
+    label_reconstruction_weight=0.003,  # Boundary-window label reconstruction (paper λ)
+    reconstruction_max_targets=256,     # Bounds the V x M projection memory
+    reconstruction_chunk_size=256,      # Rows projected per chunk
     supcon_margin=0.25,              # Additive margin for softmax
     focal_gamma=1.85,                # Focal loss gamma
 )
 ```
+
+Label reconstruction also requires a mask-token-capable tokenizer and a positive
+corruption rate (`--reconstruction_corruption_rate`, e.g. `0.3` for 80/10/10
+label-token corruption).
 
 ## 🤝 Citation
 

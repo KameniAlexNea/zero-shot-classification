@@ -25,19 +25,16 @@ from .text import (
 )
 
 __all__ = [
-    # text
-    "TextAugmentation",
-    "SuffixTruncation",
-    "RandomCaseChange",
-    "AugmentationPipeline",
     "AUGMENTATION_REGISTRY",
-    # label
-    "LabelAugmentation",
-    "LabelLimit",
-    "ScenarioAwareSampler",
-    "LabelAugmentationPipeline",
     "LABEL_AUGMENTATION_REGISTRY",
-    # loaders
+    "AugmentationPipeline",
+    "LabelAugmentation",
+    "LabelAugmentationPipeline",
+    "LabelLimit",
+    "RandomCaseChange",
+    "ScenarioAwareSampler",
+    "SuffixTruncation",
+    "TextAugmentation",
     "load_augmentation_pipeline",
     "load_label_augmentation_pipeline",
 ]

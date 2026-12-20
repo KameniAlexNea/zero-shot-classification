@@ -5,7 +5,7 @@
 
 ## Abstract
 
-Zero-shot text classification, crucial for dynamic and data-scarce environments, often struggles with computational inefficiency and limited inter-label reasoning, particularly for large label sets. We introduce GliZNet (Generalized Zero-Shot Network), a novel architecture that addresses these challenges through a joint text-label encoding mechanism, processing text and all candidate labels in a single transformer forward pass to achieve O(1) complexity. Enhanced by a multi-objective loss combining one-vs-negatives softmax cross-entropy with additive margin, focal loss, and label repulsion, GliZNet generates label-aware contextual embeddings, enabling fine-grained differentiation of semantically similar labels. Trained on a diverse synthetic dataset with online text and label augmentation, GliZNet achieves competitive performance with GLiClass-base (0.6634–0.6888 vs 0.7056 avg macro F1 across two backbone variants) using a simpler single-stage training pipeline, with both variants surpassing GLiClass-base on AG News and SST-5. This work demonstrates that efficient and context-sensitive zero-shot learning can be achieved through careful architectural design and data augmentation without requiring multi-stage training or reinforcement learning.
+Zero-shot text classification, crucial for dynamic and data-scarce environments, often struggles with computational inefficiency and limited inter-label reasoning, particularly for large label sets. We introduce GliZNet (Generalized Zero-Shot Network), a novel architecture that addresses these challenges through a joint text-label encoding mechanism, processing text and all candidate labels in a single transformer forward pass to achieve O(1) complexity. Enhanced by a multi-objective loss combining one-vs-negatives softmax cross-entropy with additive margin, focal loss, label repulsion, embedding alignment, and boundary-window label reconstruction, GliZNet generates label-aware contextual embeddings, enabling fine-grained differentiation of semantically similar labels. Trained on a diverse synthetic dataset with online text and label augmentation, GliZNet achieves competitive performance with GLiClass-base (0.6634–0.6888 vs 0.7056 avg macro F1 across two backbone variants) using a simpler single-stage training pipeline, with both variants surpassing GLiClass-base on AG News and SST-5. This work demonstrates that efficient and context-sensitive zero-shot learning can be achieved through careful architectural design and data augmentation without requiring multi-stage training or reinforcement learning.
 
 ## 1. Introduction
 
@@ -92,7 +92,7 @@ GliZNet processes text and all candidate labels in a single transformer forward 
 [CLS] text_tokens [SEP] label_1_tokens [LAB] label_2_tokens [LAB] ... label_n_tokens [LAB] [PAD]
 ```
 
-The tokenizer, based on the DeBERTa-v3 SentencePiece vocabulary, supports a maximum sequence length of 1024 tokens. A label mask (`lmask`) tensor assigns a value of 0 to text tokens and unique integers (1, 2, 3, etc.) to each label's tokens, enabling the model to distinguish components during encoding. This joint encoding captures contextual interplay between text and labels, unlike traditional O(n) methods requiring separate passes per label.
+The tokenizer wraps the backbone tokenizer (DeBERTa-v3 SentencePiece or ModernBERT) and supports a configurable maximum sequence length (512 tokens in the released training configuration). A label mask (`lmask`) tensor assigns a value of 0 to text tokens and unique integers (1, 2, 3, etc.) to each label's tokens, enabling the model to distinguish components during encoding. This joint encoding captures contextual interplay between text and labels, unlike traditional O(n) methods requiring separate passes per label.
 
 ### 3.2 Label-Aware Contextual Embeddings
 
@@ -102,24 +102,29 @@ The joint encoding produces label-aware embeddings in a single transformer pass:
 
 - **Label Representations**: The hidden state of the `[LAB]` separator token that terminates each label span serves as the label representation — a single contextual vector that has attended to all preceding label tokens via self-attention. A dropout layer is applied after extraction as a regulariser.
 - **Text Representation**: For each label, a dedicated text representation is computed by attending over all text token positions with the label's `[LAB]` embedding as the query (learnable temperature-scaled dot-product attention), producing a **label-conditioned summary** of the text. Each label's embedding acts as a query over text tokens, producing an attention-weighted summary that captures only the text evidence relevant to that specific label — so the same sentence yields semantically different representations when queried by "historical_record" versus "athletic_achievement". This is a key difference from GLiClass, which uses a single global text representation (pooled) shared across all labels.
-- **Label Enrichment** (optional): After the first-pass text pooling, labels attend to each other via multi-head self-attention over fused (label + text evidence) representations. This cooperative enrichment allows label $i$ to see what text evidence label $j$ found, enabling cooperative routing before the final scoring pass.
+- **Label Enrichment** (optional): After the first-pass text pooling, labels attend to each other via multi-head self-attention over fused (label + text evidence) representations. The residual update is L2-normalised and used as the enriched label embedding. This cooperative enrichment allows label $i$ to see what text evidence label $j$ found, enabling cooperative routing before the final scoring pass.
 
 ### 3.3 Training Objective: Multi-Objective Loss
 
-GliZNet is trained with a multi-objective loss combining four complementary terms:
+GliZNet is trained with a multi-objective loss combining five complementary terms:
 
 ```
-L_total = λ_softmax · L_softmax + λ_focal · L_focal + λ_repulsion · L_repulsion + λ_alignment · L_alignment
+L_total = λ_softmax · L_softmax
+        + λ_focal · L_focal
+        + λ_repulsion · L_repulsion
+        + λ_alignment · L_alignment
+        + λ_reconstruction · L_reconstruction
 ```
 
-where $\lambda_{\text{softmax}} = 0.8$, $\lambda_{\text{focal}} = 1.2$, $\lambda_{\text{repulsion}} = 0.4$, and $\lambda_{\text{alignment}} = 0.2$.
+where $\lambda_{\text{softmax}} = 0.8$, $\lambda_{\text{focal}} = 1.2$, $\lambda_{\text{repulsion}} = 0.4$, $\lambda_{\text{alignment}} = 0.2$, and $\lambda_{\text{reconstruction}} = 0.003$.
 
 - **One-vs-Negatives Softmax Loss ($\mathcal{L}_{\text{softmax}}$)**: For each positive label in a sample, computes the cross-entropy of that positive against all valid negatives in the same sample. Positives do not compete with each other — the denominator for positive $p$ is $\exp(\text{logit}_p) + \sum_{n \in \text{neg}} \exp(\text{logit}_n + m)$, where $m = 0.25$ is a configurable additive margin (`supcon_margin`) that forces a minimum separation before the loss saturates. Implemented via `logsumexp` for numerical stability. The loss returns 0 for pure-class samples (all-positive or all-negative) by design, as no contrastive signal exists without both classes.
 - **Focal Loss ($\mathcal{L}_{\text{focal}}$)**: A scenario-adaptive, class-balanced focal loss with $\gamma = 1.85$. Two key design choices distinguish it from standard focal loss:
   1. **Adaptive $\gamma$**: For pure-class samples where $\mathcal{L}_{\text{softmax}} = 0$, focal down-weighting ($\gamma = 1.85$) is disabled ($\gamma \to 0$, standard BCE), ensuring reliable gradients are still produced. Mixed-class samples retain full $\gamma$ for hard-example mining.
   2. **Class-balanced averaging**: Positive and negative losses are averaged separately and combined with equal weight — $\mathcal{L}_b^{\text{focal}} = (\bar{\ell}_b^{+} + \bar{\ell}_b^{-}) / c_b$ — so in a needle scenario (1 positive, 10 negatives) the single positive contributes 50% of the sample loss rather than $\approx 9\%$ under a flat average.
 - **Label Repulsion Loss ($\mathcal{L}_{\text{repulsion}}$)**: A per-sample VICReg-style regularisation (Bardes et al., ICLR 2022) that prevents label embedding collapse within each sample independently. Label embeddings are L2-normalised (with detached magnitude) and mean-centred per sample. A variance term applies a hinge loss encouraging per-dimension spread above a target ($\sigma^* = 0.05$), and a covariance term penalises squared off-diagonal entries of the per-sample covariance matrix to decorrelate dimensions. This operates within each sample only, preserving contextual sensitivity — the same label is free to have different embeddings in different text contexts.
-- **Alignment Loss ($\mathcal{L}_{	ext{alignment}}$)**: A cosine embedding loss that regularises the geometry of the embedding space. For each (text, label) pair, it pushes cosine similarity toward +1 for positive pairs and below a margin (0.2) for negative pairs. Uses asymmetric weighting: positives receive full weight (1.0) while negatives receive reduced weight (0.5) to avoid fighting the bilinear scorer. This prevents the bilinear head from learning arbitrary projections that ignore the underlying embedding structure.
+- **Alignment Loss ($\mathcal{L}_{\text{alignment}}$)**: A cosine embedding loss that regularises the geometry of the embedding space. For each (text, label) pair, it pushes cosine similarity toward +1 for positive pairs and below a margin (0.2) for negative pairs. Uses asymmetric weighting: positives receive full weight (1.0) while negatives receive reduced weight (0.5) to avoid fighting the bilinear scorer. This prevents the bilinear head from learning arbitrary projections that ignore the underlying embedding structure.
+- **Boundary-Window Reconstruction Loss ($\mathcal{L}_{\text{reconstruction}}$)**: A training-only auxiliary objective inspired by ModernELECTRA. Label tokens are corrupted at a 30% rate (80% `[MASK]`, 10% random token, 10% unchanged) and the clean label tokens are kept as reconstruction targets. Each target token is reconstructed from a linear interpolation of the two boundary hidden states of a randomly sampled window (width 3–12) that contains it; a small FFN decoder (`d → 4d → d`) projects the interpolated state onto the backbone token embedding matrix. Labels with corrupted tokens are masked from the classification loss (`label = -100`) for that example. The decoder head is discarded after training.
 
 The softmax and focal losses are complementary: softmax provides relative ranking gradients while focal loss provides absolute thresholding gradients with emphasis on hard examples, together ensuring both discriminative ranking and well-calibrated per-label probabilities.
 
@@ -167,15 +172,16 @@ GliZNet comprises three components:
 
 The architecture is optimised with AdamW (learning rate **1e-5**, effective batch size 192) over up to 10 epochs with early stopping.
 
-A key addition is **label enrichment** (`LabelContextAttention`): each label's embedding is fused with its first-pass text evidence via a linear projection, then all labels attend to each other through multi-head self-attention (8 heads) with residual connection and layer norm. The enriched label embeddings are then used for a second-pass cross-attention over text tokens, producing the final label-specific text representations used for scoring. This two-pass mechanism allows labels to cooperatively route their attention based on what other labels have found.
+A key addition is **label enrichment** (`LabelContextAttention`): each label's embedding is fused with its first-pass text evidence via a linear projection, then all labels attend to each other through multi-head self-attention (8 heads) with a residual connection and L2 normalisation. The enriched label embeddings are then used for a second-pass cross-attention over text tokens, producing the final label-specific text representations used for scoring. This two-pass mechanism allows labels to cooperatively route their attention based on what other labels have found.
 
 ### 3.6 Implementation Details
 
 For reproducibility:
 
-- `GliZNETTokenizer` uses the DeBERTa-v3 SentencePiece tokenizer, augmented with a custom `[LAB]` separator token, handling up to 1024 tokens including text and all labels.
+- `GliZNETTokenizer` wraps the backbone tokenizer (DeBERTa-v3 SentencePiece or ModernBERT) and adds a custom `[LAB]` separator token, with a configurable sequence budget (512 tokens in the released configuration) including text and all labels.
 - The backbone (`microsoft/deberta-v3-base`) was chosen for its strong contextual representations; the architecture supports any HuggingFace-compatible encoder.
 - Training is distributed across 2 GPUs using DDP via `accelerate launch` (batch size 48 per device, gradient accumulation 2).
+- Code layout: `gliznet/` contains the model, tokenizer, inference pipeline, and head export; `train_gliznet/` contains data loading, augmentations, losses, metrics, and the `GliZNetTrainer`. Training is launched with `python -m train_gliznet.train`.
 - Code: https://github.com/KameniAlexNea/zero-shot-classification — Data generation: https://github.com/KameniAlexNea/generate-gliznet-data
 
 ## 4. Experimental Evaluation

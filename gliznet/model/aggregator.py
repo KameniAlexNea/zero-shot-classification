@@ -1,9 +1,8 @@
 import math
-from typing import Tuple
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from gliznet.model.config import GliZNetConfig
 
@@ -114,7 +113,7 @@ class LabelAggregator(nn.Module):
         self,
         input_ids: torch.Tensor,
         hidden_states: torch.Tensor,
-    ) -> Tuple[torch.Tensor, ...]:
+    ) -> tuple[torch.Tensor, ...]:
         batch_size = hidden_states.shape[0]
         device = hidden_states.device
 
@@ -153,7 +152,7 @@ class LabelAggregator(nn.Module):
         lmask: torch.Tensor,
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
-    ) -> Tuple[torch.Tensor, ...]:
+    ) -> tuple[torch.Tensor, ...]:
         """Aggregate label representations and compute similarities using token-level attention.
 
         Args:
@@ -169,7 +168,7 @@ class LabelAggregator(nn.Module):
             label_embeddings: Aggregated label embeddings (N, D)
             text_aggregations: Label-specific text representations (N, D)
         """
-        B, L, D = hidden_states.shape
+        B, _L, D = hidden_states.shape
 
         hidden_states = F.normalize(hidden_states, p=2, dim=-1)
 

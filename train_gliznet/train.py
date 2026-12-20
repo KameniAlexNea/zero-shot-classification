@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 import os
 import random
 import warnings
@@ -13,18 +11,19 @@ from transformers import (
     TrainingArguments,
 )
 
-from gliznet.config.args import ModelArgs
-from gliznet.augmentation import (
+from gliznet.model import GliZNetConfig, GliZNetForSequenceClassification
+from gliznet.tokenizer import GliZNETTokenizer
+from train_gliznet.augmentation import (
     load_augmentation_pipeline,
     load_label_augmentation_pipeline,
 )
-from gliznet.data import add_tokenized_function, collate_fn, load_dataset
-from gliznet.metrics import compute_metrics
-from gliznet.model import GliZNetConfig, GliZNetForSequenceClassification
-from gliznet.tokenizer import GliZNETTokenizer
-from gliznet.trainer import GliZNetTrainer
-from gliznet.training_config import GliZNetDataConfig
-from gliznet.config.training_data import additional_datasets
+from train_gliznet.config.args import ModelArgs
+from train_gliznet.config.training_data import additional_datasets
+from train_gliznet.data import add_tokenized_function, collate_fn, load_dataset
+from train_gliznet.losses import GliZNetLoss, GliZNetLossConfig
+from train_gliznet.metrics import compute_metrics
+from train_gliznet.trainer import GliZNetTrainer
+from train_gliznet.training_config import GliZNetDataConfig
 
 os.environ["WANDB_PROJECT"] = os.getenv("WANDB_PROJECT", "gliznet")
 os.environ["WANDB_WATCH"] = "none"
@@ -59,14 +58,7 @@ def create_model_tokenizer(args: ModelArgs):
         config = GliZNetConfig.from_pretrained(
             args.model_name,
             dropout_rate=args.dropout_rate,
-            focal_loss_weight=args.focal_loss_weight,
-            focal_gamma=args.focal_gamma,
-            supcon_loss_weight=args.supcon_loss_weight,
-            label_repulsion_weight=args.label_repulsion_weight,
-            alignment_loss_weight=args.alignment_loss_weight,
-            supcon_margin=args.supcon_margin,
             scoring_method=args.scoring_method,
-            losses=args.losses,
             lab_token_id=tokenizer.lab_token_id,
             max_labels=args.max_labels,
             enrich_labels=args.enrich_labels,
@@ -82,16 +74,7 @@ def create_model_tokenizer(args: ModelArgs):
         backbone_model=args.model_name,
         dropout_rate=args.dropout_rate,
         enrich_labels=args.enrich_labels,
-        # Loss configuration
-        focal_loss_weight=args.focal_loss_weight,
-        focal_gamma=args.focal_gamma,
-        supcon_loss_weight=args.supcon_loss_weight,
-        label_repulsion_weight=args.label_repulsion_weight,
-        alignment_loss_weight=args.alignment_loss_weight,
-        supcon_margin=args.supcon_margin,
         scoring_method=args.scoring_method,
-        losses=args.losses,
-        # label id
         lab_token_id=tokenizer.lab_token_id,
         max_labels=args.max_labels,
     )
@@ -210,8 +193,24 @@ def main():
         f"Dataset loaded - Train: {len(train_data)} with {added_size} added, Val: {len(val_data)}, Test: {len(testing_data)}"
     )
 
-    # Create datasets (note: token_dropout removed, should be in collate_fn if needed)
+    # Create datasets. Label corruption for boundary-window reconstruction is
+    # applied in add_tokenized_function for the training split only.
     logger.info("Tokenizing datasets...")
+
+    reconstruction_enabled = (
+        "reconstruction" in model_args.losses
+        and model_args.label_reconstruction_weight > 0
+    )
+    if reconstruction_enabled:
+        if tokenizer.mask_token_id is None:
+            raise ValueError(
+                "Label reconstruction requires a tokenizer with a mask token."
+            )
+        if model_args.reconstruction_corruption_rate <= 0:
+            raise ValueError(
+                "Set reconstruction_corruption_rate > 0 to enable label "
+                "reconstruction masking."
+            )
 
     # Load text augmentation pipeline if enabled
     aug_pipeline = None
@@ -234,6 +233,9 @@ def main():
         as_transform=True,
         augmentation_pipeline=aug_pipeline,
         label_augmentation_pipeline=train_label_pipeline,
+        mask_token_id=(tokenizer.mask_token_id if reconstruction_enabled else None),
+        reconstruction_corruption_rate=model_args.reconstruction_corruption_rate,
+        vocab_size=len(tokenizer.tokenizer),
     )
 
     val_dataset = add_tokenized_function(
@@ -277,8 +279,15 @@ def main():
             f"Early stopping enabled with patience={model_args.early_stopping_patience}"
         )
 
+    loss_config = GliZNetLossConfig.from_args(
+        model_args, hidden_size=model.config.backbone_config.hidden_size
+    )
+    loss_fn = GliZNetLoss.from_config(loss_config)
+    logger.info(f"Loss config: {loss_config}")
+
     trainer = GliZNetTrainer(
         model=model,
+        loss_fn=loss_fn,
         processing_class=tokenizer.tokenizer,
         args=training_args,
         train_dataset=train_dataset,

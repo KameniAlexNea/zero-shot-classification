@@ -2,7 +2,7 @@
 
 ## Abstract
 
-GliZNet (Generalized Label-Informed Zero-Shot Network) is a novel architecture for zero-shot text classification that leverages label semantics through a carefully designed sequence construction, a label aggregator with cross-attention, and a multi-objective loss function combining one-vs-negatives softmax ranking, label repulsion, focal loss, and cosine alignment regularisation. This document provides a comprehensive mathematical formulation of the model, detailing how each component contributes to the overall effectiveness.
+GliZNet (Generalized Label-Informed Zero-Shot Network) is a novel architecture for zero-shot text classification that leverages label semantics through a carefully designed sequence construction, a label aggregator with cross-attention, and a multi-objective loss function combining one-vs-negatives softmax ranking, label repulsion, focal loss, cosine alignment regularisation, and training-only boundary-window label reconstruction. This document provides a comprehensive mathematical formulation of the model, detailing how each component contributes to the overall effectiveness. Model architecture lives in `gliznet`; the training objective and trainer live in `train_gliznet`.
 
 ---
 
@@ -99,7 +99,7 @@ $$
 \mathbf{z}_i = \frac{\mathbf{h}_i}{\|\mathbf{h}_i\|_2} \in \mathbb{R}^{d_h}
 $$
 
-This normalisation stabilises the cross-attention scores and constrains the input magnitude to the bilinear scorer. Note that subsequent operations (dropout during training, fused projections in `LabelContextAttention`, LayerNorm) alter the exact norm of label representations, so downstream vectors are not guaranteed to remain on the unit hypersphere.
+This normalisation stabilises the cross-attention scores and constrains the input magnitude to the bilinear scorer. Note that subsequent operations (dropout during training, fused projections in `LabelContextAttention`) alter the exact norm of label representations; when label enrichment is enabled, the enriched label embeddings are L2-normalised again after the cooperative attention residual update.
 
 A configurable dropout is applied within the `LabelAggregator` after extracting label token representations, as a regulariser during training.
 
@@ -189,7 +189,7 @@ This primitive is called once (without enrichment) or twice (with enrichment) �
 
 ### 6.3 Full Pipeline
 
-The pipeline depends on whether label enrichment is enabled (`enrich_labels=True`, current default):
+The pipeline depends on whether label enrichment is enabled (`enrich_labels=True` in the released models; the configuration default is `False`):
 
 #### Without enrichment (single pass):
 
@@ -213,10 +213,10 @@ $$
 \mathbf{f}_{b,j} = \mathbf{W}_{\text{fuse}} [\mathbf{e}_{b,j}^{\text{label}} \| \mathbf{e}_{b,j}^{\text{text}(1)}] + \mathbf{b}_{\text{fuse}}, \quad \mathbf{W}_{\text{fuse}} \in \mathbb{R}^{d_h \times 2d_h}
 $$
 
-**Cooperative label attention** — Labels attend to each other's fused context (8-head MHA with residual + LayerNorm):
+**Cooperative label attention** — Labels attend to each other's fused context (8-head MHA with residual + L2 normalisation):
 
 $$
-\tilde{\mathbf{E}}^{\text{label}} = \text{LayerNorm}\!\left(\mathbf{E}^{\text{label}} + \text{MHA}(Q{=}\mathbf{E}^{\text{label}},\, K{=}\mathbf{F},\, V{=}\mathbf{F})\right)
+\tilde{\mathbf{E}}^{\text{label}} = \frac{\mathbf{E}^{\text{label}} + \text{MHA}(Q{=}\mathbf{E}^{\text{label}},\, K{=}\mathbf{F},\, V{=}\mathbf{F})}{\left\|\mathbf{E}^{\text{label}} + \text{MHA}(Q{=}\mathbf{E}^{\text{label}},\, K{=}\mathbf{F},\, V{=}\mathbf{F})\right\|_2}
 $$
 
 where $\mathbf{F} = [\mathbf{f}_{b,1}, \ldots, \mathbf{f}_{b,K}]$. A padding mask excludes invalid label positions.
@@ -277,13 +277,13 @@ where $\tau = \exp(\log \tau_0)$ is a learnable temperature (initialized to $1/0
 
 ## 8. Loss Function: Multi-Objective Optimization
 
-GliZNet's loss is a weighted combination of four complementary objectives:
+GliZNet's loss is a weighted combination of five complementary objectives:
 
 $$
-\mathcal{L}_{\text{total}} = \lambda_{\text{softmax}} \mathcal{L}_{\text{softmax}} + \lambda_{\text{repulsion}} \mathcal{L}_{\text{repulsion}} + \lambda_{\text{focal}} \mathcal{L}_{\text{focal}} + \lambda_{\text{alignment}} \mathcal{L}_{\text{alignment}}
+\mathcal{L}_{\text{total}} = \lambda_{\text{softmax}} \mathcal{L}_{\text{softmax}} + \lambda_{\text{repulsion}} \mathcal{L}_{\text{repulsion}} + \lambda_{\text{focal}} \mathcal{L}_{\text{focal}} + \lambda_{\text{alignment}} \mathcal{L}_{\text{alignment}} + \lambda_{\text{reconstruction}} \mathcal{L}_{\text{reconstruction}}
 $$
 
-where $\lambda_{\text{softmax}} = 0.8$, $\lambda_{\text{repulsion}} = 0.4$, $\lambda_{\text{focal}} = 1.2$, and $\lambda_{\text{alignment}} = 0.2$ are hyperparameters.
+where $\lambda_{\text{softmax}} = 0.8$, $\lambda_{\text{repulsion}} = 0.4$, $\lambda_{\text{focal}} = 1.2$, $\lambda_{\text{alignment}} = 0.2$, and $\lambda_{\text{reconstruction}} = 0.003$ are hyperparameters.
 
 ### 8.1 One-vs-Negatives Softmax Loss (Primary Objective)
 
@@ -522,6 +522,38 @@ The alignment loss provides a complementary gradient signal:
 
 This means the alignment loss regularises the representations that feed *into* the bilinear scorer, ensuring they carry meaningful directional information even before the learned interaction matrix is applied.
 
+### 8.5 Boundary-Window Label Reconstruction Loss (Auxiliary, Training-Only)
+
+Adapted from the ModernELECTRA §3.4 auxiliary objective, this term adds a denoising signal to the backbone without adding parameters to the inference model.
+
+**Corruption**: During training, a fraction $p_{\text{corrupt}} = 0.3$ of label-token positions are corrupted using the 80/10/10 scheme: 80% are replaced by `[MASK]`, 10% by a random vocabulary token, and 10% are left unchanged. The clean label token IDs are stored as reconstruction targets. Any label containing at least one corrupted token receives classification target $-100$ so that its corrupted representation is excluded from the classification losses (softmax, focal, alignment).
+
+**Boundary-window decoder**: For each label-token target at position $i$, sample a window width $w \in \{w_{\min}, \ldots, w_{\max}\}$ (defaults 3 to 12) and offset $o \in \{1, \ldots, w-2\}$, then define left/right boundaries:
+
+$$
+l = i - o, \qquad r = l + w - 1
+$$
+
+The window is valid when $0 \le l < i < r < L$ and both boundary tokens are unmasked. The interpolated boundary state is:
+
+$$
+\alpha_i = \frac{i - l}{w - 1}, \qquad \mathbf{b}_i = \text{LayerNorm}\!\left((1 - \alpha_i)\mathbf{h}_l + \alpha_i \mathbf{h}_r\right)
+$$
+
+A small FFN decoder maps $d_h \to 4d_h \to d_h$ (dropout 0.1, GELU) and is projected onto the backbone token embedding matrix $\mathbf{W}_E \in \mathbb{R}^{V \times d_h}$:
+
+$$
+\mathbf{d}_i = \text{Decoder}(\mathbf{b}_i), \qquad \mathbf{p}_i = \text{softmax}(\mathbf{W}_E \mathbf{d}_i)
+$$
+
+The reconstruction loss is the mean negative log-likelihood over target label tokens $t_{i_m}$:
+
+$$
+\mathcal{L}_{\text{reconstruction}} = -\frac{1}{M}\sum_{m=1}^{M} \log p_{i_m}[t_{i_m}]
+$$
+
+To bound peak memory, at most $M_{\max} = 256$ targets are sampled per batch (`reconstruction_max_targets`) and the vocabulary projection is evaluated in chunks of 256 positions. Token embeddings are optionally detached in the decoder (`reconstruction_detach_embeddings=True`) to avoid competing with the main objective. The head is discarded after training; training checkpoints store its weights under `loss_fn.*`, which `GliZNetForSequenceClassification.from_pretrained` safely ignores.
+
 ---
 
 ## 9. Training Dynamics and Optimization
@@ -534,12 +566,13 @@ $$
 \frac{\partial \mathcal{L}_{\text{total}}}{\partial \mathbf{e}_j^{\text{label}}} = \lambda_{\text{softmax}} \frac{\partial \mathcal{L}_{\text{softmax}}}{\partial \text{sim}_j} \frac{\partial \text{sim}_j}{\partial \mathbf{e}_j^{\text{label}}} + \lambda_{\text{repulsion}} \frac{\partial \mathcal{L}_{\text{repulsion}}}{\partial \mathbf{e}_j^{\text{label}}} + \lambda_{\text{focal}} \frac{\partial \mathcal{L}_{\text{focal}}}{\partial \text{sim}_j} \frac{\partial \text{sim}_j}{\partial \mathbf{e}_j^{\text{label}}} + \lambda_{\text{alignment}} \frac{\partial \mathcal{L}_{\text{alignment}}}{\partial \mathbf{e}_j^{\text{label}}}
 $$
 
-**Four forces**:
+**Five forces**:
 
 1. **One-vs-negatives softmax**: For each positive, push its logit above all negative logits by at least margin $m$ (relative ranking)
 2. **Repulsion**: Push different labels apart within the same sample (geometric)
 3. **Focal loss**: Class-balanced, scenario-adaptive calibration signal. Full focusing ($\gamma = 1.85$) for mixed-class samples; standard BCE ($\gamma = 0$) for pure-class samples where softmax loss provides no gradient. Positive and negative class losses are averaged separately with equal weight, preventing minority-class dilution.
 4. **Alignment**: Regularise the embedding geometry — push matching text-label pairs toward high cosine similarity and non-matching pairs below a margin, ensuring the bilinear head operates on a meaningful embedding space.
+5. **Reconstruction**: Recover clean label tokens from surrounding boundary hidden states — shapes the backbone hidden representations without affecting the inference-time architecture. Its gradient flows into the backbone hidden states (and token embeddings unless detached), not directly into the label embeddings.
 
 ### 9.2 Learnable Parameters
 
@@ -551,11 +584,13 @@ Beyond the backbone, GliZNet introduces:
 | `LabelAggregator.attn_temperature` | Scalar (init$\log\sqrt{d_h}$)                                     | $1$             |
 | `LabelContextAttention.fuse`       | $\mathbf{W}_{\text{fuse}} \in \mathbb{R}^{d_h \times 2d_h}$, bias | $2d_h^2 + d_h$  |
 | `LabelContextAttention.attn`       | Q, K, V, O projections (8-head MHA)                                 | $4d_h^2 + 4d_h$ |
-| `LabelContextAttention.norm`       | LayerNorm scale + bias                                              | $2d_h$          |
+| `BoundaryWindowReconstructionHead` | Training-only FFN `d -> 4d -> d` + LayerNorm                        | $8d_h^2 + 7d_h$ |
 
-**Total new parameters**: $\approx 7d_h^2 + 7d_h + 2$. For $d_h = 768$ (DeBERTa-v3-base): $\approx 4.1\text{M}$ parameters.
+**Inference-time new parameters**: $\approx 7d_h^2 + 5d_h + 2$. For $d_h = 768$ (DeBERTa-v3-base): $\approx 4.1\text{M}$ parameters.
 
-The `LabelContextAttention` block accounts for the vast majority ($\approx 6d_h^2$). Without label enrichment (`enrich_labels=False`), only the bilinear head and attention temperature are added ($\approx d_h^2 + 2$).
+**Training-only parameters**: the reconstruction head adds $\approx 4.7\text{M}$ parameters for $d_h = 768$ and is discarded at inference.
+
+The `LabelContextAttention` block accounts for the vast majority of inference-time additions ($\approx 6d_h^2$). Without label enrichment (`enrich_labels=False`), only the bilinear head and attention temperature are added ($\approx d_h^2 + 2$).
 
 ### 9.3 Optimization Strategy
 
@@ -564,7 +599,7 @@ The `LabelContextAttention` block accounts for the vast majority ($\approx 6d_h^
 - Optimizer: AdamW with weight decay
 - Learning rate: 1e-5 to 5e-5 (lower for backbone, higher for new parameters)
 - Warmup: 10% of total steps
-- Loss weights: $\lambda_{\text{softmax}} = 0.8$, $\lambda_{\text{focal}} = 1.2$ ($\gamma = 1.85$, adaptive), $\lambda_{\text{repulsion}} = 0.4$, $\lambda_{\text{alignment}} = 0.2$; margin $m = 0.25$
+- Loss weights: $\lambda_{\text{softmax}} = 0.8$, $\lambda_{\text{focal}} = 1.2$ ($\gamma = 1.85$, adaptive), $\lambda_{\text{repulsion}} = 0.4$, $\lambda_{\text{alignment}} = 0.2$, $\lambda_{\text{reconstruction}} = 0.003$; margin $m = 0.25$
 
 **Scheduler**: Cosine decay after warmup to prevent overfitting
 
@@ -780,11 +815,12 @@ Together, these design choices create a powerful, efficient, and interpretable z
 | $\mathcal{L}_{\text{repulsion}}$ | Per-sample VICReg repulsion loss              | scalar                        |
 | $\mathcal{L}_{\text{focal}}$     | Adaptive focal loss                           | scalar                        |
 | $\mathcal{L}_{\text{alignment}}$ | Cosine alignment regularisation loss          | scalar                        |
+| $\mathcal{L}_{\text{reconstruction}}$ | Training-only boundary-window reconstruction loss | scalar                     |
 
 ---
 
 ---
 
-**Document Version**: 2.2
-**Last Updated**: May 22, 2026
+**Document Version**: 2.3
+**Last Updated**: December 19, 2026
 **Author**: Alex Kameni

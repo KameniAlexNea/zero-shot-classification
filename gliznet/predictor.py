@@ -1,4 +1,4 @@
-from typing import Dict, List, Literal, Optional, Union
+from typing import Literal
 
 import torch
 from pydantic import BaseModel
@@ -14,7 +14,7 @@ class LabelScore(BaseModel):
 
 class ModelOutput(BaseModel):
     text: str
-    labels: List[LabelScore]
+    labels: list[LabelScore]
 
 
 class ZeroShotClassificationPipeline:
@@ -46,7 +46,7 @@ class ZeroShotClassificationPipeline:
         model: GliZNetForSequenceClassification,
         tokenizer: GliZNETTokenizer,
         classification_type: Literal["multi-label", "multi-class"] = "multi-label",
-        device: Optional[str] = None,
+        device: str | None = None,
     ):
         """Initialize the classification pipeline.
 
@@ -74,7 +74,7 @@ class ZeroShotClassificationPipeline:
         cls,
         model_name_or_path: str,
         classification_type: Literal["multi-label", "multi-class"] = "multi-label",
-        device: Optional[str] = None,
+        device: str | None = None,
         **kwargs,
     ) -> "ZeroShotClassificationPipeline":
         """Load a pipeline from a pretrained model.
@@ -98,11 +98,11 @@ class ZeroShotClassificationPipeline:
 
     def __call__(
         self,
-        text: Union[str, List[str]],
-        labels: Union[List[str], List[List[str]]],
-        threshold: Optional[float] = None,
+        text: str | list[str],
+        labels: list[str] | list[list[str]],
+        threshold: float | None = None,
         classification_type: Literal["multi-label", "multi-class"] = None,
-    ) -> Union[ModelOutput, List[ModelOutput]]:
+    ) -> ModelOutput | list[ModelOutput]:
         """Classify text(s) with given label(s).
 
         Args:
@@ -155,11 +155,11 @@ class ZeroShotClassificationPipeline:
     @torch.inference_mode()
     def _predict_batch(
         self,
-        texts: List[str],
-        all_labels: List[List[str]],
-        threshold: Optional[float] = None,
+        texts: list[str],
+        all_labels: list[list[str]],
+        threshold: float | None = None,
         classification_type: Literal["multi-label", "multi-class"] = None,
-    ) -> List[List[Dict[str, Union[str, float]]]]:
+    ) -> list[list[dict[str, str | float]]]:
         """Internal batch prediction method."""
         classification_type = classification_type or self.classification_type
         # Tokenize

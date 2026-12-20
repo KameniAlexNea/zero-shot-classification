@@ -17,7 +17,6 @@ from abc import ABC, abstractmethod
 import nlpaug.augmenter.char as nac
 import nlpaug.augmenter.word as naw
 
-
 # ─── Custom augmentations (no nlpaug equivalent) ─────────────────────────────
 
 SUFFIX_TRUNCATIONS = [
@@ -109,9 +108,11 @@ class PunctuationRemoval(TextAugmentation):
         result = []
         for ch in text:
             if ch in string.punctuation:
-                if self.keep_apostrophe and ch == "'":
-                    result.append(ch)
-                elif random.random() >= self.punct_prob:
+                if (
+                    self.keep_apostrophe
+                    and ch == "'"
+                    or random.random() >= self.punct_prob
+                ):
                     result.append(ch)
             else:
                 result.append(ch)

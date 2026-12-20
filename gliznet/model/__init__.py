@@ -1,12 +1,11 @@
 from transformers import AutoConfig, AutoModel
 
 from gliznet.model.aggregator import LabelAggregator
+from gliznet.model.config import GliZNetConfig
 from gliznet.model.gliznet_modelling import (
     GliZNetForSequenceClassification,
     GliZNetPreTrainedModel,
 )
-from gliznet.model.config import GliZNetConfig
-from gliznet.model.losses import GliZNetLoss
 from gliznet.model.outputs import GliZNetOutput
 
 # Register with HuggingFace Auto* classes so that
@@ -18,9 +17,8 @@ AutoModel.register(GliZNetConfig, GliZNetForSequenceClassification)
 
 __all__ = [
     "GliZNetConfig",
-    "GliZNetOutput",
-    "LabelAggregator",
-    "GliZNetLoss",
-    "GliZNetPreTrainedModel",
     "GliZNetForSequenceClassification",
+    "GliZNetOutput",
+    "GliZNetPreTrainedModel",
+    "LabelAggregator",
 ]

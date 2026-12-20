@@ -4,46 +4,36 @@ GliZNet: Zero-shot text classification system.
 A zero-shot classification system inspired by the GLiNER paper, designed to classify text
 into positive or negative labels using BERT-based embeddings and contrastive learning.
 
+This package contains the model, tokenizer, and inference pipeline. Training code lives
+in the separate ``train_gliznet`` package.
+
 Architecture:
     - Custom tokenizer that formats input as: [CLS] text [SEP] [LAB] label1 [LAB] label2 ...
     - Backbone transformer for encoding text and labels jointly
     - Token-level cross-attention to build label-specific text representations
     - Bilinear head for scoring text-label pairs
-    - Multi-component loss (BCE + multi-label softmax + optional label repulsion)
 """
 
-from .augmentation import (
-    AugmentationPipeline,
-    LabelAugmentationPipeline,
-    LabelLimit,
-    ScenarioAwareSampler,
-    load_augmentation_pipeline,
-    load_label_augmentation_pipeline,
+from .model import (
+    GliZNetConfig,
+    GliZNetForSequenceClassification,
+    GliZNetOutput,
+    GliZNetPreTrainedModel,
 )
-from .data import (
-    add_tokenized_function,
-    collate_fn,
-    load_dataset,
+from .predictor import (
+    LabelScore,
+    ModelOutput,
+    ZeroShotClassificationPipeline,
 )
-from .model import GliZNetForSequenceClassification, GliZNetOutput
-from .predictor import ZeroShotClassificationPipeline
 from .tokenizer import GliZNETTokenizer
-from .training_config import GliZNetDataConfig, LabelName
 
 __all__ = [
+    "GliZNETTokenizer",
+    "GliZNetConfig",
     "GliZNetForSequenceClassification",
     "GliZNetOutput",
-    "GliZNETTokenizer",
+    "GliZNetPreTrainedModel",
+    "LabelScore",
+    "ModelOutput",
     "ZeroShotClassificationPipeline",
-    "GliZNetDataConfig",
-    "load_dataset",
-    "add_tokenized_function",
-    "collate_fn",
-    "LabelLimit",
-    "ScenarioAwareSampler",
-    "LabelAugmentationPipeline",
-    "AugmentationPipeline",
-    "load_augmentation_pipeline",
-    "load_label_augmentation_pipeline",
-    "LabelName",
 ]
