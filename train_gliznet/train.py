@@ -104,6 +104,23 @@ def add_additional_ds(
     return ds
 
 
+def resolve_predictive_loss_conflict(
+    model_args: ModelArgs, predictive_enabled: bool
+) -> None:
+    """Disable boundary-window reconstruction when JEPA prediction is enabled."""
+    if not predictive_enabled or "reconstruction" not in model_args.losses:
+        return
+    if model_args.label_reconstruction_weight > 0:
+        logger.warning(
+            "JEPA predictive learning replaces boundary-window label "
+            "reconstruction; disabling reconstruction for this run."
+        )
+    model_args.losses = [
+        name for name in model_args.losses if name != "reconstruction"
+    ]
+    model_args.label_reconstruction_weight = 0.0
+
+
 def seed_everything(seed: int = 42):
     """Set random seed for reproducibility."""
     import random
@@ -148,6 +165,7 @@ def main():
     predictive_config = predictive_args.to_config(
         hidden_size=model.config.backbone_config.hidden_size
     )
+    resolve_predictive_loss_conflict(model_args, predictive_config is not None)
     if predictive_config is not None:
         logger.info(f"Predictive JEPA config: {predictive_config}")
 

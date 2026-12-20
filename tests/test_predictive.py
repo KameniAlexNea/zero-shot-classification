@@ -445,6 +445,36 @@ class TestPredictiveModule:
             assert torch.allclose(target_param, expected)
 
 
+class TestObjectiveResolution:
+    def test_predictive_disables_reconstruction(self):
+        from train_gliznet.config.args import ModelArgs
+        from train_gliznet.train import resolve_predictive_loss_conflict
+
+        args = ModelArgs(
+            losses=["softmax", "focal", "reconstruction"],
+            label_reconstruction_weight=0.003,
+        )
+        resolve_predictive_loss_conflict(args, predictive_enabled=True)
+        assert args.losses == ["softmax", "focal"]
+        assert args.label_reconstruction_weight == 0.0
+
+    def test_predictive_keeps_other_losses_and_baseline_keeps_reconstruction(self):
+        from train_gliznet.config.args import ModelArgs
+        from train_gliznet.train import resolve_predictive_loss_conflict
+
+        baseline = ModelArgs(
+            losses=["softmax", "reconstruction"],
+            label_reconstruction_weight=0.003,
+        )
+        resolve_predictive_loss_conflict(baseline, predictive_enabled=False)
+        assert baseline.losses == ["softmax", "reconstruction"]
+        assert baseline.label_reconstruction_weight == pytest.approx(0.003)
+
+        jepa = ModelArgs(losses=["softmax", "focal"])
+        resolve_predictive_loss_conflict(jepa, predictive_enabled=True)
+        assert jepa.losses == ["softmax", "focal"]
+
+
 class TestTrainerIntegration:
     def _make_trainer(self, tmp_path):
         from transformers import TrainingArguments

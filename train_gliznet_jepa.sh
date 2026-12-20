@@ -39,19 +39,15 @@ nohup accelerate launch -m train_gliznet.train \
     --enrich_labels \
     --save_only_model \
     \
-    `# Loss Configuration (classification + boundary-window reconstruction)` \
+    `# Loss Configuration (classification only; reconstruction is replaced by JEPA)` \
     --focal_loss_weight 1.2 \
     --focal_gamma 1.85 \
     --supcon_loss_weight 0.8 \
     --label_repulsion_weight 0.4 \
     --supcon_margin 0.25 \
     --scoring_method bilinear \
-    --losses softmax repulsion focal alignment reconstruction \
+    --losses softmax repulsion focal alignment \
     --alignment_loss_weight 0.2 \
-    --label_reconstruction_weight 0.003 \
-    --reconstruction_corruption_rate 0.3 \
-    --reconstruction_max_targets 256 \
-    --reconstruction_chunk_size 256 \
     \
     `# Predictive JEPA Branch (training-only)` \
     --jepa_enabled \
