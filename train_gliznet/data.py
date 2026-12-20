@@ -15,6 +15,13 @@ from torch.nn.utils.rnn import pad_sequence
 from gliznet.tokenizer import GliZNETTokenizer
 
 from .augmentation import AugmentationPipeline, LabelAugmentationPipeline, LabelLimit
+from .predictive import (
+    PredictiveConfig,
+    build_predictive_example,
+    collate_predictive,
+    collate_predictive_single,
+    has_predictive_fields,
+)
 from .training_config import LabelName
 
 
@@ -142,6 +149,7 @@ def add_tokenized_function(
     mask_token_id: int | None = None,
     reconstruction_corruption_rate: float = 0.0,
     vocab_size: int | None = None,
+    predictive_config: PredictiveConfig | None = None,
 ) -> datasets.Dataset:
     """Tokenize the HuggingFace dataset using the GliZNETTokenizer.
 
@@ -160,6 +168,12 @@ def add_tokenized_function(
     Returns:
         Tokenized dataset
     """
+    if predictive_config is not None and not as_transform:
+        raise ValueError(
+            "predictive_config requires as_transform=True because predictive "
+            "target fields have variable shapes across samples."
+        )
+
     # Default label augmentation: just LabelLimit (same behavior as before)
     if label_augmentation_pipeline is None:
         label_augmentation_pipeline = LabelAugmentationPipeline(
@@ -175,6 +189,7 @@ def add_tokenized_function(
         # Prepare (text, labels) tuples for tokenizer
         tokenizer_inputs = []
         labels_batch = []
+        predictive_samples = []
 
         for text, raw_texts, raw_ints in zip(texts, raw_texts_batch, raw_ints_batch):
             # Apply text augmentation pipeline if provided
@@ -186,6 +201,10 @@ def add_tokenized_function(
 
             tokenizer_inputs.append((text, label_texts))
             labels_batch.append(torch.tensor(label_ints, dtype=torch.float32))
+            if predictive_config is not None:
+                predictive_samples.append(
+                    build_predictive_example(text, tokenizer, predictive_config)
+                )
 
         # Tokenize all examples in batch
         tokenized: dict[str, torch.Tensor] = tokenizer(
@@ -235,6 +254,8 @@ def add_tokenized_function(
         if reconstruction_targets is not None:
             result["reconstruction_targets"] = reconstruction_targets
             result["reconstruction_mask"] = reconstruction_mask
+        if predictive_samples:
+            result.update(collate_predictive(predictive_samples))
         return result
 
     if as_transform:
@@ -290,6 +311,8 @@ def collate_fn(batch: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
             result["reconstruction_mask"] = torch.as_tensor(
                 batch["reconstruction_mask"]
             ).bool()
+        if has_predictive_fields(batch):
+            result.update(collate_predictive_single(batch))
         return result
 
     # Dynamic padding: pad input_ids / attention_mask / lmask to the longest
@@ -332,4 +355,6 @@ def collate_fn(batch: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
     if reconstruction_targets is not None:
         result["reconstruction_targets"] = reconstruction_targets
         result["reconstruction_mask"] = reconstruction_mask
+    if batch and all(has_predictive_fields(item) for item in batch):
+        result.update(collate_predictive(batch))
     return result

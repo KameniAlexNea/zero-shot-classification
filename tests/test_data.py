@@ -115,6 +115,48 @@ def test_corrupt_label_tokens():
     assert (corrupted[mask] == 99).any()
 
 
+def test_tokenized_dataset_with_predictive_fields():
+    from train_gliznet.predictive import PredictiveConfig
+
+    hf_data = Dataset.from_dict(
+        {
+            "text": [
+                "Alpha beta gamma. Delta epsilon zeta.",
+                "One two three. Four five six.",
+            ],
+            LabelName.ltext: [["a"], ["b", "c"]],
+            LabelName.lint: [[1], [0, 1]],
+        }
+    )
+    tokenizer = GliZNETTokenizer.from_pretrained(
+        "bert-base-uncased", model_max_length=128
+    )
+    predictive_config = PredictiveConfig(
+        hidden_size=8,
+        min_context_tokens=2,
+        min_target_tokens=2,
+        max_target_spans=2,
+        max_length=64,
+        predictor_hidden_size=16,
+        predictor_heads=2,
+        predictor_layers=1,
+    )
+    tokenized = add_tokenized_function(
+        hf_dataset=hf_data,
+        tokenizer=tokenizer,
+        shuffle_labels=False,
+        predictive_config=predictive_config,
+    )
+    item = tokenized[0]
+    assert "jepa_context_input_ids" in item
+    assert item["jepa_target_mask"].any()
+
+    batch = collate_fn([tokenized[0], tokenized[1]])
+    assert batch["jepa_context_input_ids"].shape[0] == 2
+    assert batch["jepa_target_input_ids"].shape[0] == 2
+    assert batch["jepa_target_mask"].dtype == torch.bool
+
+
 def test_collate_with_reconstruction_fields():
     item0 = {
         "input_ids": torch.tensor([1, 2, 3, 4]),
