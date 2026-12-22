@@ -211,7 +211,16 @@ def main():
         min_label_length=data_config.min_label_length,
     )
     train_data = datasets.concatenate_datasets([train_data_base, train_data_fixed])
-    train_data.shuffle(seed=training_args.data_seed, writer_batch_size=50000)
+    # shuffle() returns a new dataset; the result must be kept.
+    train_data = train_data.shuffle(
+        seed=training_args.data_seed, writer_batch_size=50000
+    )
+    if 0 < model_args.max_train_samples < len(train_data):
+        train_data = train_data.select(range(model_args.max_train_samples))
+    if 0 < model_args.max_eval_samples < len(val_data):
+        val_data = val_data.shuffle(seed=training_args.data_seed).select(
+            range(model_args.max_eval_samples)
+        )
     size_before = len(train_data)
     if model_args.use_additional_datasets and model_args.max_extended_ds_size > 0:
         train_data = add_additional_ds(
