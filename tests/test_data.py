@@ -116,7 +116,12 @@ def test_corrupt_label_tokens():
 
 
 def test_tokenized_dataset_with_predictive_fields():
-    from train_gliznet.predictive import PredictiveConfig
+    from train_gliznet.data import GliZNetCollator
+    from train_gliznet.predictive import (
+        PredictiveConfig,
+        PredictiveTextTransform,
+        collate_predictive_fields,
+    )
 
     hf_data = Dataset.from_dict(
         {
@@ -145,13 +150,16 @@ def test_tokenized_dataset_with_predictive_fields():
         hf_dataset=hf_data,
         tokenizer=tokenizer,
         shuffle_labels=False,
-        predictive_config=predictive_config,
+        text_feature_builders=[PredictiveTextTransform(tokenizer, predictive_config)],
     )
     item = tokenized[0]
     assert "jepa_context_input_ids" in item
     assert item["jepa_target_mask"].any()
 
-    batch = collate_fn([tokenized[0], tokenized[1]])
+    # The default collator ignores JEPA fields; the JEPA collator adds them.
+    assert "jepa_context_input_ids" not in collate_fn([tokenized[0], tokenized[1]])
+    collator = GliZNetCollator([collate_predictive_fields])
+    batch = collator([tokenized[0], tokenized[1]])
     assert batch["jepa_context_input_ids"].shape[0] == 2
     assert batch["jepa_target_input_ids"].shape[0] == 2
     assert batch["jepa_target_mask"].dtype == torch.bool
@@ -182,3 +190,43 @@ def test_collate_with_reconstruction_fields():
     assert out["reconstruction_targets"][1, 3].item() == -100
     assert out["reconstruction_mask"][1, 3].item() is False
     assert out["reconstruction_mask"].dtype == torch.bool
+
+
+def test_text_feature_builder_sees_augmented_text():
+    seen = []
+
+    def builder(texts):
+        seen.extend(texts)
+        return {"extra": torch.zeros(len(texts))}
+
+    hf_data = Dataset.from_dict(
+        {"text": ["hello world"], LabelName.ltext: [["a"]], LabelName.lint: [[1]]}
+    )
+    tokenizer = GliZNETTokenizer.from_pretrained(
+        "bert-base-uncased", model_max_length=64
+    )
+    tokenized = add_tokenized_function(
+        hf_dataset=hf_data,
+        tokenizer=tokenizer,
+        shuffle_labels=False,
+        augmentation_pipeline=lambda text: text.upper(),
+        text_feature_builders=[builder],
+    )
+    assert "extra" in tokenized[0]
+    assert seen == ["HELLO WORLD"]
+
+
+def test_text_feature_builders_require_transform():
+    hf_data = Dataset.from_dict(
+        {"text": ["x"], LabelName.ltext: [["a"]], LabelName.lint: [[1]]}
+    )
+    tokenizer = GliZNETTokenizer.from_pretrained(
+        "bert-base-uncased", model_max_length=64
+    )
+    with pytest.raises(ValueError, match="as_transform"):
+        add_tokenized_function(
+            hf_dataset=hf_data,
+            tokenizer=tokenizer,
+            as_transform=False,
+            text_feature_builders=[lambda texts: {}],
+        )

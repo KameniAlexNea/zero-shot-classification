@@ -19,10 +19,15 @@ from train_gliznet.augmentation import (
 )
 from train_gliznet.config.args import ModelArgs
 from train_gliznet.config.training_data import additional_datasets
-from train_gliznet.data import add_tokenized_function, collate_fn, load_dataset
+from train_gliznet.data import GliZNetCollator, add_tokenized_function, load_dataset
 from train_gliznet.losses import GliZNetLoss, GliZNetLossConfig
 from train_gliznet.metrics import compute_metrics
-from train_gliznet.predictive import PredictiveArgs, PredictiveModule
+from train_gliznet.predictive import (
+    PredictiveArgs,
+    PredictiveModule,
+    PredictiveTextTransform,
+    collate_predictive_fields,
+)
 from train_gliznet.trainer import GliZNetTrainer
 from train_gliznet.training_config import GliZNetDataConfig
 
@@ -115,9 +120,7 @@ def resolve_predictive_loss_conflict(
             "JEPA predictive learning replaces boundary-window label "
             "reconstruction; disabling reconstruction for this run."
         )
-    model_args.losses = [
-        name for name in model_args.losses if name != "reconstruction"
-    ]
+    model_args.losses = [name for name in model_args.losses if name != "reconstruction"]
     model_args.label_reconstruction_weight = 0.0
 
 
@@ -263,7 +266,11 @@ def main():
         mask_token_id=(tokenizer.mask_token_id if reconstruction_enabled else None),
         reconstruction_corruption_rate=model_args.reconstruction_corruption_rate,
         vocab_size=len(tokenizer.tokenizer),
-        predictive_config=predictive_config,
+        text_feature_builders=(
+            [PredictiveTextTransform(tokenizer, predictive_config)]
+            if predictive_config is not None
+            else []
+        ),
     )
 
     val_dataset = add_tokenized_function(
@@ -320,6 +327,12 @@ def main():
         )
         logger.info("Predictive JEPA branch enabled (training-only).")
 
+    # One collator for train and eval: JEPA fields only exist in the train split
+    # and collate_predictive_fields returns {} when they are absent.
+    data_collator = GliZNetCollator(
+        [collate_predictive_fields] if predictive_config is not None else []
+    )
+
     trainer = GliZNetTrainer(
         model=model,
         loss_fn=loss_fn,
@@ -328,7 +341,7 @@ def main():
         args=training_args,
         train_dataset=train_dataset,
         eval_dataset=val_dataset,
-        data_collator=collate_fn,
+        data_collator=data_collator,
         callbacks=callbacks,
         compute_metrics=metrics,
     )
