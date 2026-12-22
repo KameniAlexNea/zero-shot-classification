@@ -80,13 +80,13 @@ python -m train_gliznet.train \
     --save_strategy no \
     --early_stopping_patience 0 \
     --eval_do_concat_batches False \
-    --gradient_checkpointing \
+    --activation_checkpointing \
     --dataloader_pin_memory \
     --dataloader_num_workers 4 \
     --dataloader_prefetch_factor 1 \
     --bf16 \
     --logging_steps 25 \
     --disable_tqdm True \
-    --report_to none \
+    --report_to wandb \
     --remove_unused_columns False \
     2>&1 | tee "${OUT}/train.log"
