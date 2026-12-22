@@ -160,10 +160,23 @@ python -m train_gliznet.train \
 bash train_gliznet_jepa.sh
 ```
 
+How it works:
+
+- **Context**: each hidden span is replaced by one `[MASK]`; the predictor
+  queries that token's contextual hidden state (`--jepa_query_mode mask_token`).
+  `position` keeps the legacy behaviour (spans deleted, absolute-index query).
+- **Targets**: the EMA encoder reads the full unmasked text and each span is
+  mean-pooled (`--jepa_target_mode full`; `isolated` encodes spans alone).
+  Targets average the top `--jepa_target_layers` layers, are layer-normed, and
+  centred with a running mean (`--jepa_target_center_momentum`, 0 disables).
+- **Cost**: `--jepa_batch_fraction` runs the branch on the leading fraction of
+  every micro-batch. If no sample has a valid target, a differentiable zero
+  keeps predictor parameters visible to DDP.
+- **Monitoring**: `jepa/pred`, `jepa/cos`, `jepa/target_std`, `jepa/variance`,
+  `jepa/covariance` and `jepa/momentum` are logged with the training loss.
+
 See `train_gliznet/predictive/` for masking, the EMA target encoder, predictor,
-objectives, collator, and trainer callback. On skipped `jepa_batch_fraction`
-steps, the predictive module still adds a differentiable zero-loss graph that
-touches its trainable parameters, keeping them visible to DDP.
+objectives, collator, and trainer callback.
 
 ## 📁 Repository Structure
 
