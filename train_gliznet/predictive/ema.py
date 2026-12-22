@@ -1,28 +1,9 @@
 """Exponential moving average target encoder for the predictive JEPA branch."""
 
 import copy
-import math
 
 import torch
 from torch import nn
-
-
-def cosine_momentum(
-    step: int,
-    total_steps: int | None,
-    start: float = 0.99,
-    end: float = 0.9999,
-) -> float:
-    """Cosine schedule from ``start`` to ``end`` over ``total_steps``."""
-    if not 0.0 < start < 1.0 or not 0.0 < end < 1.0:
-        raise ValueError("momentum start and end must be in (0, 1)")
-    if end < start:
-        raise ValueError("momentum end must be >= momentum start")
-    if total_steps is None or total_steps <= 0:
-        return float(end)
-    progress = min(max(float(step) / float(total_steps), 0.0), 1.0)
-    cos_term = 0.5 * (1.0 + math.cos(math.pi * progress))
-    return float(end - (end - start) * cos_term)
 
 
 class EMATargetEncoder(nn.Module):
@@ -34,7 +15,7 @@ class EMATargetEncoder(nn.Module):
     at each update.
     """
 
-    def __init__(self, online_module: nn.Module, momentum: float = 0.99):
+    def __init__(self, online_module: nn.Module, momentum: float = 0.99925):
         super().__init__()
         if not 0.0 < momentum < 1.0:
             raise ValueError("momentum must be in (0, 1)")

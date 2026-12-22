@@ -139,8 +139,6 @@ def test_tokenized_dataset_with_predictive_fields():
     predictive_config = PredictiveConfig(
         hidden_size=8,
         min_context_tokens=2,
-        min_target_tokens=2,
-        max_target_spans=2,
         max_length=64,
         predictor_hidden_size=16,
         predictor_heads=2,
@@ -161,7 +159,7 @@ def test_tokenized_dataset_with_predictive_fields():
     collator = GliZNetCollator([collate_predictive_fields])
     batch = collator([tokenized[0], tokenized[1]])
     assert batch["jepa_context_input_ids"].shape[0] == 2
-    assert batch["jepa_target_input_ids"].shape[0] == 2
+    assert batch["jepa_target_positions"].shape[0] == 2
     assert batch["jepa_target_mask"].dtype == torch.bool
 
 

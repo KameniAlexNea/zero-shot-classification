@@ -1,4 +1,4 @@
-"""Training-only predictive (JEPA-style) representation learning for GliZNet."""
+"""Training-only JEPA representation learning for GliZNet (I-JEPA / V-JEPA 2.1)."""
 
 from .callback import PredictiveEMACallback
 from .collator import (
@@ -11,44 +11,30 @@ from .collator import (
     has_predictive_fields,
 )
 from .config import PredictiveArgs, PredictiveConfig
-from .ema import EMATargetEncoder, cosine_momentum
-from .masking import build_predictive_example, split_sentences
-from .module import (
-    PredictiveModule,
-    infer_hidden_size,
-    masked_mean_pool,
-    pop_predictive_inputs,
-    span_mean_pool,
-)
-from .objectives import (
-    LatentPredictionLoss,
-    PredictiveObjective,
-    VICRegRegularizer,
-)
-from .predictor import TargetLatentPredictor
+from .ema import EMATargetEncoder
+from .masking import build_predictive_example, sample_blocks
+from .module import PredictiveModule, infer_hidden_size, pop_predictive_inputs
+from .objectives import latent_prediction_loss
+from .predictor import TargetLatentPredictor, sinusoidal_embedding
 
 __all__ = [
     "PREDICTIVE_KEYS",
     "EMATargetEncoder",
-    "LatentPredictionLoss",
     "PredictiveArgs",
     "PredictiveConfig",
     "PredictiveEMACallback",
     "PredictiveModule",
-    "PredictiveObjective",
     "PredictiveTextTransform",
     "TargetLatentPredictor",
-    "VICRegRegularizer",
     "add_predictive_tokenization",
     "build_predictive_example",
     "collate_predictive",
     "collate_predictive_fields",
     "collate_predictive_single",
-    "cosine_momentum",
     "has_predictive_fields",
     "infer_hidden_size",
-    "masked_mean_pool",
+    "latent_prediction_loss",
     "pop_predictive_inputs",
-    "span_mean_pool",
-    "split_sentences",
+    "sample_blocks",
+    "sinusoidal_embedding",
 ]

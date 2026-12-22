@@ -1,91 +1,90 @@
-"""Lightweight Transformer predictor for the predictive JEPA branch."""
+"""Narrow self-attention predictor for the I-JEPA branch."""
+
+import math
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from .config import PredictiveConfig
 
 
+def sinusoidal_embedding(positions: torch.Tensor, dim: int) -> torch.Tensor:
+    """Fixed sin/cos embedding of integer positions: (...,) -> (..., dim)."""
+    half = dim // 2
+    freqs = torch.exp(
+        -math.log(10000.0)
+        * torch.arange(half, device=positions.device, dtype=torch.float32)
+        / half
+    )
+    angles = positions.float().unsqueeze(-1) * freqs
+    emb = torch.cat([angles.sin(), angles.cos()], dim=-1)
+    return F.pad(emb, (0, dim - emb.shape[-1]))
+
+
 class TargetLatentPredictor(nn.Module):
-    """Predict target-span latent representations from text-only context.
+    """Predict the target encoder's per-token outputs for one target block.
 
-    A small Transformer decoder cross-attends over the online context encoder
-    hidden states. Each query is a learned slot embedding plus a locator:
-
-    * ``query_mode="mask_token"``: the projected hidden state of the ``[MASK]``
-      that replaced the span. The encoder places it in context, so no absolute
-      position table is needed.
-    * ``query_mode="position"``: a learned embedding of the span centre index in
-      the original text (legacy).
+    As in I-JEPA, the predictor is a narrow transformer over the context
+    encoder outputs (projected to the predictor width) followed by one shared
+    mask token per target position. Every token gets a fixed sinusoidal
+    embedding of its position in the full sequence, so the predictor knows
+    where the context tokens sit and where each target token belongs. The
+    outputs at the mask tokens are the predictions.
     """
 
     def __init__(self, config: PredictiveConfig):
         super().__init__()
-        self.config = config
-        self.max_target_spans = config.max_target_spans
-        self.max_target_positions = config.max_target_positions
-        self.query_mode = config.query_mode
-        hidden = config.predictor_hidden_size
-        out_dim = config.hidden_size
-
-        self.input_projection = nn.Linear(config.hidden_size, hidden)
-        self.target_queries = nn.Embedding(config.max_target_spans, hidden)
-        if self.query_mode == "position":
-            self.position_embedding = nn.Embedding(config.max_target_positions, hidden)
-        else:
-            self.position_embedding = None
-        decoder_layer = nn.TransformerDecoderLayer(
-            d_model=hidden,
+        width = config.predictor_hidden_size
+        self.width = width
+        self.input_projection = nn.Linear(config.hidden_size, width)
+        self.mask_token = nn.Parameter(torch.zeros(width))
+        nn.init.trunc_normal_(self.mask_token, std=0.02)
+        layer = nn.TransformerEncoderLayer(
+            d_model=width,
             nhead=config.predictor_heads,
-            dim_feedforward=4 * hidden,
+            dim_feedforward=4 * width,
             dropout=config.predictor_dropout,
+            activation="gelu",
             batch_first=True,
             norm_first=True,
         )
-        self.decoder = nn.TransformerDecoder(
-            decoder_layer, num_layers=config.predictor_layers
+        self.blocks = nn.TransformerEncoder(
+            layer, num_layers=config.predictor_layers, enable_nested_tensor=False
         )
-        self.output_norm = nn.LayerNorm(hidden)
-        self.output_projection = nn.Linear(hidden, out_dim)
-        self.out_dim = out_dim
+        self.output_norm = nn.LayerNorm(width)
+        self.output_projection = nn.Linear(width, config.hidden_size)
 
     def forward(
         self,
-        context_hidden_states: torch.Tensor,
-        context_attention_mask: torch.Tensor,
+        context_states: torch.Tensor,
+        context_mask: torch.Tensor,
+        context_positions: torch.Tensor,
         target_positions: torch.Tensor,
+        target_mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Return predicted target representations of shape (B, K, out_dim)."""
-        batch_size = context_hidden_states.shape[0]
-        num_targets = target_positions.shape[1]
-        if num_targets == 0:
-            return context_hidden_states.new_zeros((batch_size, 0, self.out_dim))
+        """Predict target latents; one row per (sample, target block).
 
-        memory = self.input_projection(context_hidden_states)
-        context_mask = context_attention_mask.bool()
-        memory_key_padding_mask = ~context_mask
-        # A fully masked row would produce NaNs in cross-attention. Keep the
-        # first position visible in that degenerate case; the loss will still
-        # be zero when no target is valid.
-        all_masked = memory_key_padding_mask.all(dim=1)
-        if all_masked.any():
-            memory_key_padding_mask = memory_key_padding_mask.clone()
-            memory_key_padding_mask[all_masked, 0] = False
+        Args:
+            context_states: (N, Lc, D) context encoder outputs.
+            context_mask: (N, Lc) valid context tokens.
+            context_positions: (N, Lc) full-sequence positions of context tokens.
+            target_positions: (N, Lb) full-sequence positions to predict.
+            target_mask: (N, Lb) valid target tokens.
 
-        slots = torch.arange(num_targets, device=target_positions.device)
-        slots = slots % self.max_target_spans
-        queries = self.target_queries(slots).unsqueeze(0)
-        if self.position_embedding is None:
-            index = target_positions.clamp(0, memory.shape[1] - 1)
-            index = index.unsqueeze(-1).expand(-1, -1, memory.shape[-1])
-            queries = queries + memory.gather(1, index)
-        else:
-            position_ids = target_positions.clamp(0, self.max_target_positions - 1)
-            queries = queries + self.position_embedding(position_ids)
-
-        decoded = self.decoder(
-            tgt=queries,
-            memory=memory,
-            memory_key_padding_mask=memory_key_padding_mask,
+        Returns:
+            (N, Lb, D) predicted target-encoder outputs.
+        """
+        context = self.input_projection(context_states)
+        dtype = context.dtype
+        context = context + sinusoidal_embedding(context_positions, self.width).to(
+            dtype
         )
-        return self.output_projection(self.output_norm(decoded))
+        queries = self.mask_token.to(dtype) + sinusoidal_embedding(
+            target_positions, self.width
+        ).to(dtype)
+        tokens = torch.cat([context, queries], dim=1)
+        padding = ~torch.cat([context_mask.bool(), target_mask.bool()], dim=1)
+        out = self.blocks(tokens, src_key_padding_mask=padding)
+        out = out[:, context.shape[1] :]
+        return self.output_projection(self.output_norm(out))

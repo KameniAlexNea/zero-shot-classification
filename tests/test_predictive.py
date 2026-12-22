@@ -1,4 +1,4 @@
-"""Tests for the training-only predictive (JEPA) branch."""
+"""Tests for the training-only I-JEPA branch."""
 
 import random
 import re
@@ -10,16 +10,13 @@ from torch import nn
 
 from train_gliznet.predictive import (
     EMATargetEncoder,
-    LatentPredictionLoss,
     PredictiveConfig,
     PredictiveModule,
-    PredictiveObjective,
     TargetLatentPredictor,
-    VICRegRegularizer,
     build_predictive_example,
     collate_predictive,
-    cosine_momentum,
-    split_sentences,
+    latent_prediction_loss,
+    sample_blocks,
 )
 from train_gliznet.predictive.collator import (
     add_predictive_tokenization,
@@ -76,44 +73,33 @@ class TinyBackbone(nn.Module):
 def _config(**overrides):
     defaults = {
         "hidden_size": 8,
-        "mask_ratio": 0.35,
-        "mask_unit": "sentence",
         "min_context_tokens": 2,
-        "min_target_tokens": 2,
-        "max_target_spans": 2,
         "max_length": 128,
-        "max_target_positions": 32,
         "predictor_layers": 1,
         "predictor_heads": 2,
         "predictor_hidden_size": 16,
-        "predictor_dropout": 0.0,
         "loss_weight": 0.5,
-        "variance_weight": 0.1,
-        "covariance_weight": 0.01,
-        "batch_fraction": 1.0,
     }
     defaults.update(overrides)
     return PredictiveConfig(**defaults)
 
 
-def _sample_batch(batch=2, hidden=8):
-    # full: [CLS] t t t t t t [SEP]; spans [1,3) and [4,6) are hidden.
+def _sample_batch(batch=2):
+    # full: [CLS] t1 t2 t3 t4 t5 t6 [SEP]; block 0 hides t2 t3, block 1 hides t5.
     full = torch.randint(10, 64, (batch, 8))
-    context = torch.randint(10, 64, (batch, 6))
-    context[:, 1] = 3  # [MASK] for span 0
-    context[:, 3] = 3  # [MASK] for span 1
-    target = torch.randint(10, 64, (batch, 2, 2))
+    context = torch.randint(10, 64, (batch, 5))
     return {
         "jepa_context_input_ids": context,
         "jepa_context_attention_mask": torch.ones_like(context),
+        "jepa_context_positions": torch.tensor([[0, 1, 4, 6, 7]] * batch),
         "jepa_full_input_ids": full,
         "jepa_full_attention_mask": torch.ones_like(full),
-        "jepa_target_spans": torch.tensor([[[1, 3], [4, 6]]] * batch),
-        "jepa_target_input_ids": target,
-        "jepa_target_attention_mask": torch.ones_like(target),
-        "jepa_target_positions": torch.tensor([[1, 3]] * batch),
-        "jepa_target_mask": torch.ones((batch, 2), dtype=torch.bool),
+        "jepa_target_positions": torch.tensor([[[2, 3], [5, 0]]] * batch),
+        "jepa_target_mask": torch.tensor([[[True, True], [True, False]]] * batch),
     }
+
+
+TEXT = " ".join(f"w{i}" for i in range(40))
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -122,173 +108,79 @@ def _sample_batch(batch=2, hidden=8):
 
 
 class TestMasking:
-    TEXT = "Alpha beta gamma. Delta epsilon zeta. Eta theta iota."
+    def test_blocks_follow_paper_scales_and_context_excludes_targets(self):
+        config = _config()
+        rng = random.Random(0)
+        for _ in range(50):
+            context, blocks = sample_blocks(40, config, rng)
+            assert len(blocks) == 4
+            for block in blocks:
+                assert 6 <= len(block) <= 8  # round(0.15..0.2 * 40)
+                assert block == list(range(block[0], block[-1] + 1))
+            hidden = {i for block in blocks for i in block}
+            assert hidden.isdisjoint(context)
+            assert len(context) >= config.min_context_tokens
 
-    def test_split_sentences(self):
-        spans = split_sentences(self.TEXT)
-        assert len(spans) == 3
-        assert [self.TEXT[s:e].strip() for s, e in spans] == [
-            "Alpha beta gamma.",
-            "Delta epsilon zeta.",
-            "Eta theta iota.",
-        ]
-
-    def test_sentence_masking_hides_whole_sentences(self):
-        tokenizer = FakeTokenizer()
-        config = _config(mask_unit="sentence")
+    def test_example_positions_index_the_full_sequence(self):
         sample = build_predictive_example(
-            self.TEXT, tokenizer, config, rng=random.Random(0)
-        )
-        assert sample["jepa_target_mask"].any()
-        target_ids = sample["jepa_target_input_ids"]
-        target_attn = sample["jepa_target_attention_mask"]
-        masked_ids = target_ids[target_attn.bool()].tolist()
-        context_ids = sample["jepa_context_input_ids"].tolist()
-        assert set(masked_ids).isdisjoint(context_ids)
-        # [CLS] + kept tokens + one [MASK] per span + [SEP]
-        k = target_ids.shape[0]
-        assert context_ids[0] == 1 and context_ids[-1] == 2
-        assert len(context_ids) == 2 + (9 - len(masked_ids)) + k
-        for row in range(k):
-            assert int(target_attn[row].sum()) == 3
-        # Every query index points at a [MASK] in the context.
-        for pos in sample["jepa_target_positions"].tolist():
-            assert context_ids[pos] == 3
-
-    def test_full_text_and_spans_match_isolated_targets(self):
-        tokenizer = FakeTokenizer()
-        config = _config(mask_unit="sentence")
-        sample = build_predictive_example(
-            self.TEXT, tokenizer, config, rng=random.Random(0)
+            TEXT, FakeTokenizer(), _config(), rng=random.Random(0)
         )
         full = sample["jepa_full_input_ids"].tolist()
-        assert full[0] == 1 and full[-1] == 2 and len(full) == 11
-        for row, (start, end) in enumerate(sample["jepa_target_spans"].tolist()):
-            span = sample["jepa_target_input_ids"][row][: end - start].tolist()
-            assert full[start:end] == span
-
-    def test_position_mode_deletes_spans(self):
-        tokenizer = FakeTokenizer()
-        config = _config(mask_unit="token", mask_ratio=0.3, query_mode="position")
-        sample = build_predictive_example(
-            self.TEXT, tokenizer, config, rng=random.Random(1)
-        )
         context = sample["jepa_context_input_ids"].tolist()
-        assert 3 not in context
-        assert len(context) == 2 + 6  # [CLS] + 6 kept tokens + [SEP]
-        ((start, end),) = sample["jepa_target_spans"].tolist()
-        # Legacy query: centre index in original-text coordinates (no [CLS]).
-        assert sample["jepa_target_positions"].tolist() == [(start - 1 + end - 2) // 2]
+        positions = sample["jepa_context_positions"].tolist()
+        assert full[0] == 1 and full[-1] == 2 and len(full) == 42
+        # Context holds only visible tokens, each at its full-sequence position.
+        assert 3 not in context  # no [MASK] token in the context
+        assert [full[p] for p in positions] == context
+        targets = sample["jepa_target_positions"]
+        mask = sample["jepa_target_mask"]
+        assert targets.shape[0] == 4
+        hidden = set(targets[mask].tolist())
+        assert hidden.isdisjoint(positions)
+        assert 0 not in hidden and len(full) - 1 not in hidden
 
-    def test_sentencepiece_leading_space_offsets_stay_in_their_sentence(self):
-        class SpaceOffsets(FakeTokenizer):
-            # Mimic SentencePiece: each word's offset starts at its leading space.
-            def __call__(self, text, return_offsets_mapping=False, **kwargs):
-                out = super().__call__(
-                    text, return_offsets_mapping=return_offsets_mapping, **kwargs
-                )
-                if return_offsets_mapping:
-                    out["offset_mapping"] = [
-                        (s - 1 if s > 0 else s, e) for s, e in out["offset_mapping"]
-                    ]
-                return out
-
-        from train_gliznet.predictive.masking import (
-            _sentence_token_spans,
-            _tokenize_with_offsets,
-        )
-
-        ids, offsets = _tokenize_with_offsets(SpaceOffsets(), self.TEXT, 128)
-        assert _sentence_token_spans(ids, offsets, self.TEXT) == [
-            (0, 3),
-            (3, 6),
-            (6, 9),
-        ]
-
-    def test_mask_mode_requires_mask_token(self):
-        class NoMask(FakeTokenizer):
-            mask_token_id = None
-
-        with pytest.raises(ValueError, match="mask token"):
-            build_predictive_example(self.TEXT, NoMask(), _config())
-
-    def test_token_masking_is_contiguous_and_keeps_context(self):
-        tokenizer = FakeTokenizer()
-        config = _config(mask_unit="token", mask_ratio=0.3)
+    def test_short_text_returns_no_blocks(self):
         sample = build_predictive_example(
-            self.TEXT, tokenizer, config, rng=random.Random(1)
+            "One", FakeTokenizer(), _config(), rng=random.Random(0)
         )
-        target_ids = sample["jepa_target_input_ids"]
-        target_attn = sample["jepa_target_attention_mask"].bool()
-        assert target_ids.shape[0] == 1
-        masked = target_ids[0][target_attn[0]].tolist()
-        assert len(masked) == 3
-        # [CLS] + 6 kept + [MASK] + [SEP]
-        assert len(sample["jepa_context_input_ids"]) == 9
-
-    def test_short_text_returns_empty_target(self):
-        tokenizer = FakeTokenizer()
-        config = _config(min_context_tokens=4, min_target_tokens=2)
-        sample = build_predictive_example("One two", tokenizer, config)
-        assert sample["jepa_target_mask"].numel() == 0
-        assert sample["jepa_target_input_ids"].shape == (0, 0)
-        assert sample["jepa_target_spans"].shape == (0, 2)
+        assert sample["jepa_target_positions"].shape == (0, 0)
+        assert not sample["jepa_target_mask"].any()
+        assert torch.equal(
+            sample["jepa_context_input_ids"], sample["jepa_full_input_ids"]
+        )
 
     def test_masking_is_seeded(self):
-        tokenizer = FakeTokenizer()
-        config = _config(mask_unit="token")
         a = build_predictive_example(
-            self.TEXT, tokenizer, config, rng=random.Random(42)
+            TEXT, FakeTokenizer(), _config(), rng=random.Random(42)
         )
         b = build_predictive_example(
-            self.TEXT, tokenizer, config, rng=random.Random(42)
+            TEXT, FakeTokenizer(), _config(), rng=random.Random(42)
         )
-        for key in sample_keys():
+        for key in PREDICTIVE_KEYS:
             assert torch.equal(a[key], b[key])
 
-    def test_collate_predictive_pads_ragged_samples(self):
+    def test_collate_pads_ragged_samples(self):
         tokenizer = FakeTokenizer()
-        config = _config(min_context_tokens=2, min_target_tokens=2)
-        first = build_predictive_example(
-            self.TEXT, tokenizer, config, rng=random.Random(0)
+        long = build_predictive_example(
+            TEXT, tokenizer, _config(), rng=random.Random(0)
         )
-        short = build_predictive_example(
-            "One two three. Four five six.", tokenizer, config, rng=random.Random(0)
-        )
-        batch = collate_predictive([first, short])
-        # first: [CLS] + 6 kept + 1 [MASK] + [SEP]; full text is 9 + 2 tokens.
-        assert batch["jepa_context_input_ids"].shape == (2, 9)
-        assert batch["jepa_full_input_ids"].shape == (2, 11)
-        assert batch["jepa_target_input_ids"].shape == (2, 1, 3)
-        assert batch["jepa_target_spans"].shape == (2, 1, 2)
+        short = build_predictive_example("One", tokenizer, _config())
+        batch = collate_predictive([long, short])
+        assert batch["jepa_full_input_ids"].shape == (2, 42)
+        assert batch["jepa_target_positions"].shape[:2] == (2, 4)
         assert batch["jepa_target_mask"].dtype == torch.bool
-
-    def test_collate_predictive_handles_invalid_sample(self):
-        tokenizer = FakeTokenizer()
-        config = _config(min_context_tokens=4, min_target_tokens=2)
-        valid = build_predictive_example(
-            self.TEXT, tokenizer, config, rng=random.Random(0)
-        )
-        invalid = build_predictive_example("Too short", tokenizer, config)
-        batch = collate_predictive([valid, invalid])
-        assert batch["jepa_target_mask"][1].sum().item() == 0
-        assert batch["jepa_target_input_ids"].shape[0] == 2
+        assert not batch["jepa_target_mask"][1].any()
 
     def test_add_predictive_tokenization(self):
         from datasets import Dataset
 
-        hf_dataset = Dataset.from_dict(
-            {"text": [self.TEXT, "One two three. Four five six."]}
+        hf_dataset = Dataset.from_dict({"text": [TEXT, "a b c d e f g h i j"]})
+        transformed = add_predictive_tokenization(
+            hf_dataset, FakeTokenizer(), _config()
         )
-        config = _config()
-        transformed = add_predictive_tokenization(hf_dataset, FakeTokenizer(), config)
         item = transformed[0]
         assert set(PREDICTIVE_KEYS) <= set(item.keys())
         assert item["jepa_target_mask"].any()
-
-
-def sample_keys():
-    return PREDICTIVE_KEYS
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -306,7 +198,6 @@ class TestEMA:
             ema.target.parameters(), online.parameters()
         ):
             assert torch.equal(target_param, online_param)
-
         output = ema(input_ids=torch.tensor([[1, 2]]))
         assert not output.last_hidden_state.requires_grad
 
@@ -324,167 +215,72 @@ class TestEMA:
             for param in online.parameters():
                 param.add_(1.0)
             online.running.add_(5.0)
-
-        applied = ema.update(online, momentum=0.8)
-        assert applied == pytest.approx(0.8)
+        assert ema.update(online, momentum=0.8) == pytest.approx(0.8)
         for target_param, old_param, online_param in zip(
             ema.target.parameters(), old, online.parameters()
         ):
-            expected = 0.8 * old_param + 0.2 * online_param
-            assert torch.allclose(target_param, expected)
+            assert torch.allclose(target_param, 0.8 * old_param + 0.2 * online_param)
         assert torch.equal(ema.target.running, online.running)
-
-    def test_cosine_momentum_schedule(self):
-        assert cosine_momentum(0, 10, 0.99, 0.9999) == pytest.approx(0.99)
-        assert cosine_momentum(10, 10, 0.99, 0.9999) == pytest.approx(0.9999)
-        values = [cosine_momentum(step, 10, 0.99, 0.9999) for step in range(11)]
-        assert values == sorted(values)
-        assert cosine_momentum(0, None, 0.99, 0.9999) == pytest.approx(0.9999)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Predictor
+# Predictor and loss
 # ──────────────────────────────────────────────────────────────────────────────
 
 
 class TestPredictor:
-    def test_output_shape_and_ignored_padding(self):
-        torch.manual_seed(0)
-        config = _config(predictor_dropout=0.0)
-        predictor = TargetLatentPredictor(config).eval()
+    def _inputs(self):
         context = torch.randn(2, 4, 8)
-        mask = torch.tensor([[1, 1, 1, 0], [1, 1, 1, 0]])
-        # Queries always point at real [MASK] tokens, never at padding.
-        positions = torch.tensor([[0, 2], [1, 2]])
+        return (
+            context,
+            torch.tensor([[1, 1, 1, 0], [1, 1, 1, 1]]),
+            torch.tensor([[0, 1, 5, 0], [0, 2, 3, 7]]),
+            torch.tensor([[2, 3], [4, 0]]),
+            torch.tensor([[True, True], [True, False]]),
+        )
 
-        out = predictor(context, mask, positions)
-        assert out.shape == (2, 2, 8)
-
-        changed = context.clone()
-        changed[:, 3] = torch.randn(2, 8) * 100
-        out_changed = predictor(changed, mask, positions)
-        assert torch.allclose(out, out_changed, atol=1e-5)
-
-    def test_mask_token_query_uses_query_hidden_state(self):
+    def test_output_shape_and_padding_is_ignored(self):
         torch.manual_seed(0)
         predictor = TargetLatentPredictor(_config()).eval()
-        assert predictor.position_embedding is None
-        context = torch.randn(1, 4, 8)
-        mask = torch.ones(1, 4, dtype=torch.long)
-        a = predictor(context, mask, torch.tensor([[1]]))
-        b = predictor(context, mask, torch.tensor([[2]]))
+        inputs = self._inputs()
+        out = predictor(*inputs)
+        assert out.shape == (2, 2, 8)
+        changed = list(inputs)
+        changed[0] = inputs[0].clone()
+        changed[0][0, 3] = 100.0  # padded context token of row 0
+        assert torch.allclose(predictor(*changed)[0], out[0], atol=1e-5)
+
+    def test_prediction_depends_on_target_position(self):
+        torch.manual_seed(0)
+        predictor = TargetLatentPredictor(_config()).eval()
+        context, cmask, cpos, _, _ = self._inputs()
+        mask = torch.ones(2, 1, dtype=torch.bool)
+        a = predictor(context, cmask, cpos, torch.tensor([[2], [4]]), mask)
+        b = predictor(context, cmask, cpos, torch.tensor([[6], [5]]), mask)
         assert not torch.allclose(a, b)
 
-    def test_position_mode_keeps_position_table(self):
-        predictor = TargetLatentPredictor(_config(query_mode="position"))
-        assert isinstance(predictor.position_embedding, nn.Embedding)
+    def test_gradients_reach_context_and_parameters(self):
+        predictor = TargetLatentPredictor(_config())
+        inputs = list(self._inputs())
+        inputs[0].requires_grad_(True)
+        predictor(*inputs).sum().backward()
+        assert inputs[0].grad is not None
+        assert predictor.mask_token.grad is not None
 
-    def test_empty_targets_and_gradients(self):
-        config = _config(predictor_dropout=0.0)
-        predictor = TargetLatentPredictor(config)
-        context = torch.randn(2, 4, 8, requires_grad=True)
-        mask = torch.ones(2, 4, dtype=torch.long)
-        empty = predictor(context, mask, torch.zeros(2, 0, dtype=torch.long))
-        assert empty.shape == (2, 0, config.hidden_size)
-
-        out = predictor(context, mask, torch.tensor([[1], [2]]))
-        out.sum().backward()
-        assert context.grad is not None
-        assert any(p.grad is not None for p in predictor.parameters())
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Objectives
-# ──────────────────────────────────────────────────────────────────────────────
-
-
-class TestObjectives:
-    def test_cosine_prediction_loss_and_stop_gradient(self):
-        config = _config(loss_type="cosine")
-        loss_fn = LatentPredictionLoss(config)
-        predicted = torch.randn(2, 2, 8, requires_grad=True)
-        target = predicted.detach().clone().requires_grad_(True)
-
-        loss = loss_fn(predicted, target)
-        assert loss.item() == pytest.approx(0.0, abs=1e-6)
+    def test_l1_loss_masks_and_stops_target_gradient(self):
+        predicted = torch.zeros(2, 3, requires_grad=True)
+        target = torch.tensor([[1.0, -2.0, 3.0], [9.0, 9.0, 9.0]], requires_grad=True)
+        mask = torch.tensor([True, False])
+        loss = latent_prediction_loss(predicted, target, mask)
+        assert loss.item() == pytest.approx(2.0)  # mean |0 - (1, -2, 3)|
         loss.backward()
-        assert predicted.grad is not None
         assert target.grad is None
-
-        opposite = -predicted.detach()
-        assert loss_fn(predicted, opposite).item() == pytest.approx(2.0, abs=1e-5)
-
-    def test_prediction_loss_respects_mask(self):
-        config = _config(loss_type="cosine")
-        loss_fn = LatentPredictionLoss(config)
-        predicted = torch.randn(2, 2, 8, requires_grad=True)
-        target = torch.randn(2, 2, 8)
-        mask = torch.tensor([[True, False], [True, False]])
-
-        loss = loss_fn(predicted, target, mask)
-        changed = predicted.detach().clone()
-        changed[:, 1] = torch.randn(2, 8) * 10
-        loss_changed = loss_fn(changed, target, mask)
-        assert torch.allclose(loss.detach(), loss_changed, atol=1e-6)
-
-        empty_mask = torch.zeros(2, 2, dtype=torch.bool)
-        zero = loss_fn(predicted, target, empty_mask)
-        assert zero.item() == pytest.approx(0.0)
-        zero.backward()
-
-    def test_smooth_l1_prediction_loss(self):
-        config = _config(loss_type="smooth_l1")
-        loss_fn = LatentPredictionLoss(config)
-        predicted = torch.randn(2, 2, 8, requires_grad=True)
-        target = torch.randn(2, 2, 8)
-        loss = loss_fn(predicted, target)
-        assert torch.isfinite(loss)
-        assert loss.item() > 0.0
-
-    def test_vicreg_penalizes_collapse_and_correlation(self):
-        config = _config(variance_gamma=1.0)
-        reg = VICRegRegularizer(config)
-
-        collapsed = torch.ones(16, 8)
-        collapsed_terms = reg(collapsed)
-        assert collapsed_terms["variance"].item() == pytest.approx(1.0)
-        assert collapsed_terms["covariance"].item() == pytest.approx(0.0)
-
-        torch.manual_seed(0)
-        diverse = torch.randn(64, 8)
-        diverse_terms = reg(diverse)
-        assert diverse_terms["variance"].item() < collapsed_terms["variance"].item()
-
-        base = torch.randn(64, 1)
-        correlated = base.repeat(1, 8)
-        correlated_terms = reg(correlated)
         assert (
-            correlated_terms["covariance"].item() > diverse_terms["covariance"].item()
+            latent_prediction_loss(
+                predicted, target, torch.zeros(2, dtype=torch.bool)
+            ).item()
+            == 0.0
         )
-
-    def test_vicreg_is_scale_invariant(self):
-        # The predictor must not satisfy the hinge just by growing its outputs.
-        reg = VICRegRegularizer(_config(variance_gamma=1.0))
-        torch.manual_seed(0)
-        x = torch.randn(32, 8)
-        small, large = reg(x * 0.01), reg(x * 100.0)
-        assert torch.allclose(small["variance"], large["variance"], atol=1e-5)
-        assert torch.allclose(small["covariance"], large["covariance"], atol=1e-4)
-
-    def test_combined_objective_weights(self):
-        config = _config()
-        objective = PredictiveObjective(config)
-        predicted = torch.randn(4, 8, requires_grad=True)
-        target = torch.randn(4, 8)
-        terms = objective(predicted, target)
-        expected = (
-            config.loss_weight * terms["predictive"]
-            + config.variance_weight * terms["variance"]
-            + config.covariance_weight * terms["covariance"]
-        )
-        assert torch.allclose(terms["total"], expected)
-        terms["total"].backward()
-        assert predicted.grad is not None
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -496,60 +292,27 @@ class TestPredictiveModule:
     def test_forward_backward_and_frozen_target(self):
         torch.manual_seed(0)
         backbone = TinyBackbone()
-        module = PredictiveModule(
-            backbone, _config(variance_weight=0.0, covariance_weight=0.0)
-        )
-        batch = _sample_batch()
-
-        out = module(backbone, **batch)
-        assert set(out) == {"predictive", "variance", "covariance", "total", "metrics"}
+        module = PredictiveModule(backbone, _config())
+        out = module(backbone, **_sample_batch())
+        assert set(out) == {"predictive", "total", "metrics"}
         assert set(out["metrics"]) == {"cos", "target_std", "num_targets"}
-        assert torch.isfinite(out["total"])
+        assert out["metrics"]["num_targets"].item() == 2 * 3
+        assert out["total"].item() == pytest.approx(0.5 * out["predictive"].item())
         out["total"].backward()
         assert backbone.embedding.weight.grad is not None
-        assert any(p.grad is not None for p in module.predictor.parameters())
+        assert all(p.grad is not None for p in module.predictor.parameters())
         assert all(p.grad is None for p in module.target_encoder.parameters())
 
-    @pytest.mark.parametrize("target_mode", ["full", "isolated"])
-    def test_target_modes_run(self, target_mode):
+    def test_targets_are_layer_normed_full_text_outputs(self):
         backbone = TinyBackbone()
-        module = PredictiveModule(backbone, _config(target_mode=target_mode))
-        out = module(backbone, **_sample_batch())
-        assert torch.isfinite(out["total"])
-        out["total"].backward()
-        assert backbone.embedding.weight.grad is not None
-
-    def test_full_targets_pool_full_text_spans(self):
-        backbone = TinyBackbone()
-        module = PredictiveModule(
-            backbone, _config(target_layer_norm=False, target_center_momentum=0.0)
-        )
+        module = PredictiveModule(backbone, _config())
         batch = _sample_batch(batch=1)
-        valid = batch["jepa_target_mask"].bool()
-        targets = module._encode_targets(valid, batch)
-        hidden = backbone.embedding(batch["jepa_full_input_ids"])[0]
-        expected = torch.stack([hidden[1:3].mean(0), hidden[4:6].mean(0)])
+        targets = module._encode_targets(
+            batch["jepa_full_input_ids"], batch["jepa_full_attention_mask"]
+        )
+        hidden = backbone.embedding(batch["jepa_full_input_ids"])
+        expected = torch.nn.functional.layer_norm(hidden, hidden.shape[-1:])
         assert torch.allclose(targets, expected, atol=1e-6)
-
-    def test_target_centering_tracks_running_mean(self):
-        backbone = TinyBackbone()
-        module = PredictiveModule(backbone, _config(target_center_momentum=0.5))
-        module.train()
-        first = torch.ones(4, 8)
-        centered = module._center(first)
-        assert torch.allclose(centered, torch.zeros_like(first))
-        module._center(torch.full((4, 8), 3.0))
-        assert torch.allclose(module.target_center, torch.full((8,), 2.0))
-        module.eval()
-        module._center(torch.full((4, 8), 100.0))
-        assert torch.allclose(module.target_center, torch.full((8,), 2.0))
-
-    def test_compute_uses_leading_batch_fraction(self):
-        backbone = TinyBackbone()
-        module = PredictiveModule(backbone, _config(batch_fraction=0.25))
-        batch = _sample_batch(batch=8)
-        out = module.compute(backbone, batch)
-        assert out["metrics"]["num_targets"].item() == 2 * 2  # ceil(8*0.25)=2 samples
 
     def test_no_valid_targets_returns_zero(self):
         backbone = TinyBackbone()
@@ -560,27 +323,22 @@ class TestPredictiveModule:
         assert out["total"].item() == pytest.approx(0.0)
 
     def test_zero_loss_keeps_trainable_params_in_graph(self):
-        backbone = TinyBackbone()
-        module = PredictiveModule(backbone, _config())
+        module = PredictiveModule(TinyBackbone(), _config())
         zero = module.zero_loss()
-        assert zero.item() == pytest.approx(0.0)
         zero.backward()
         assert all(p.grad is not None for p in module.predictor.parameters())
 
     def test_update_target_encoder_tracks_online(self):
         online = TinyBackbone()
-        module = PredictiveModule(
-            online, _config(target_momentum_start=0.9, target_momentum_end=0.9)
-        )
+        module = PredictiveModule(online, _config(target_momentum=0.9))
         old = [p.detach().clone() for p in module.target_encoder.target.parameters()]
         with torch.no_grad():
             online.embedding.weight.add_(1.0)
-        module.update_target_encoder(online, step=0, total_steps=10)
+        module.update_target_encoder(online)
         for target_param, old_param, online_param in zip(
             module.target_encoder.target.parameters(), old, online.parameters()
         ):
-            expected = 0.9 * old_param + 0.1 * online_param
-            assert torch.allclose(target_param, expected)
+            assert torch.allclose(target_param, 0.9 * old_param + 0.1 * online_param)
 
 
 class TestObjectiveResolution:

@@ -1,15 +1,13 @@
-"""High-level training-only JEPA module composed of predictor, target encoder and loss."""
-
-import math
+"""Training-only JEPA module: EMA target encoder, predictor and loss."""
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 from .config import PredictiveConfig
-from .ema import EMATargetEncoder, cosine_momentum
+from .ema import EMATargetEncoder
 from .masking import PREDICTIVE_KEYS
-from .objectives import PredictiveObjective
+from .objectives import latent_prediction_loss
 from .predictor import TargetLatentPredictor
 
 
@@ -23,29 +21,6 @@ def infer_hidden_size(backbone: nn.Module) -> int:
     return int(hidden_size)
 
 
-def masked_mean_pool(
-    hidden_states: torch.Tensor,
-    attention_mask: torch.Tensor,
-) -> torch.Tensor:
-    mask = attention_mask.bool().unsqueeze(-1).to(hidden_states.dtype)
-    denom = mask.sum(dim=1).clamp(min=1e-6)
-    return (hidden_states * mask).sum(dim=1) / denom
-
-
-def span_mean_pool(
-    hidden_states: torch.Tensor,
-    attention_mask: torch.Tensor,
-    spans: torch.Tensor,
-) -> torch.Tensor:
-    """Mean-pool ``[start, end)`` spans: (B, L, D), (B, L), (B, K, 2) -> (B, K, D)."""
-    positions = torch.arange(hidden_states.shape[1], device=hidden_states.device)
-    inside = (positions >= spans[..., :1]) & (positions < spans[..., 1:])
-    inside = inside & attention_mask.bool().unsqueeze(1)
-    weights = inside.to(hidden_states.dtype)
-    denom = weights.sum(dim=-1, keepdim=True).clamp(min=1.0)
-    return torch.bmm(weights, hidden_states) / denom
-
-
 def pop_predictive_inputs(inputs: dict) -> dict[str, torch.Tensor] | None:
     """Remove JEPA fields from a batch; ``None`` unless all of them are present."""
     fields = {key: inputs.pop(key, None) for key in PREDICTIVE_KEYS}
@@ -55,12 +30,13 @@ def pop_predictive_inputs(inputs: dict) -> dict[str, torch.Tensor] | None:
 
 
 class PredictiveModule(nn.Module):
-    """Self-supervised latent prediction branch attached during training only.
+    """Self-supervised I-JEPA branch attached during training only.
 
-    The module owns an EMA copy of the online backbone, a small target-latent
-    predictor, and the predictive/VICReg objective. It is attached to the
-    GliZNet model as a training-only submodule, so its trainable predictor
-    parameters are optimized while target-encoder parameters stay frozen.
+    The context encoder (the online GliZNet backbone) sees only the visible
+    tokens; the EMA target encoder sees the full text and its layer-normed
+    per-token outputs are the targets; the predictor regresses them for every
+    target block. The predictor is trained; the target encoder is frozen and
+    updated by EMA after each optimizer step.
     """
 
     def __init__(self, online_backbone: nn.Module, config: PredictiveConfig):
@@ -73,175 +49,90 @@ class PredictiveModule(nn.Module):
             )
         self.config = config
         self.target_encoder = EMATargetEncoder(
-            online_backbone, momentum=config.target_momentum_start
+            online_backbone, momentum=config.target_momentum
         )
         self.predictor = TargetLatentPredictor(config)
-        self.objective = PredictiveObjective(config)
-        self.register_buffer("target_center", torch.zeros(hidden_size))
-        self.register_buffer("target_center_ready", torch.zeros((), dtype=torch.bool))
 
     def zero_loss(self, reference: torch.Tensor | None = None) -> torch.Tensor:
         """Differentiable zero that still touches trainable parameters.
 
         Keeping predictor parameters in the autograd graph when no sample has a
-        valid target prevents DDP from treating them as unused parameters.
+        target block prevents DDP from treating them as unused parameters.
         """
         zero = (
             reference.new_zeros((), dtype=torch.float32)
             if reference is not None
-            else None
+            else torch.zeros(())
         )
         for param in self.parameters():
-            if not param.requires_grad:
-                continue
-            term = param.sum() * 0.0
-            zero = term if zero is None else zero + term
-        if zero is None:
-            zero = torch.zeros(())
+            if param.requires_grad:
+                zero = zero + param.sum() * 0.0
         return zero
 
-    def update_target_encoder(
-        self,
-        online_backbone: nn.Module,
-        step: int | None = None,
-        total_steps: int | None = None,
-        momentum: float | None = None,
-    ) -> float:
-        if momentum is None:
-            momentum = cosine_momentum(
-                step or 0,
-                total_steps,
-                start=self.config.target_momentum_start,
-                end=self.config.target_momentum_end,
-            )
-        return self.target_encoder.update(online_backbone, momentum=momentum)
-
-    def compute(
-        self, online_backbone: nn.Module, inputs: dict[str, torch.Tensor]
-    ) -> dict[str, torch.Tensor]:
-        """Run the branch on the leading ``batch_fraction`` of the batch.
-
-        Running on a slice of every step (rather than every 1/fraction steps)
-        keeps the same average cost while spreading the gradient evenly.
-        """
-        batch_size = inputs["jepa_context_input_ids"].shape[0]
-        n = max(1, math.ceil(batch_size * self.config.batch_fraction))
-        if n < batch_size:
-            inputs = {key: value[:n] for key, value in inputs.items()}
-        return self(online_backbone, **inputs)
-
-    def _layer_states(self, outputs, attention_mask: torch.Tensor) -> torch.Tensor:
-        k = self.config.target_layers
-        if k == 1:
-            layers = [outputs.last_hidden_state]
-        else:
-            hidden_states = getattr(outputs, "hidden_states", None)
-            if hidden_states is None or len(hidden_states) - 1 < k:
-                raise ValueError(
-                    f"target_layers={k} exceeds the encoder's available layers"
-                )
-            layers = hidden_states[-k:]
-        layers = [layer.float() for layer in layers]
-        if self.config.target_layer_norm:
-            layers = [F.layer_norm(layer, layer.shape[-1:]) for layer in layers]
-        return torch.stack(layers).mean(dim=0)
+    def update_target_encoder(self, online_backbone: nn.Module) -> float:
+        """EMA step of the target encoder towards the online backbone."""
+        return self.target_encoder.update(online_backbone)
 
     @torch.no_grad()
-    def _encode_targets(self, valid: torch.Tensor, inputs: dict) -> torch.Tensor:
-        """Return (N_valid, D) target latents from the EMA encoder."""
-        want_layers = self.config.target_layers > 1
-        if self.config.target_mode == "full":
-            mask = inputs["jepa_full_attention_mask"]
-            outputs = self.target_encoder(
-                input_ids=inputs["jepa_full_input_ids"],
-                attention_mask=mask,
-                output_hidden_states=want_layers,
-                return_dict=True,
-            )
-            states = self._layer_states(outputs, mask)
-            return span_mean_pool(states, mask, inputs["jepa_target_spans"])[valid]
-
-        mask = inputs["jepa_target_attention_mask"][valid]
-        outputs = self.target_encoder(
-            input_ids=inputs["jepa_target_input_ids"][valid],
-            attention_mask=mask,
-            output_hidden_states=want_layers,
+    def _encode_targets(
+        self, full_input_ids: torch.Tensor, full_attention_mask: torch.Tensor
+    ) -> torch.Tensor:
+        """(B, L, D) layer-normed EMA encoder outputs of the full text."""
+        hidden = self.target_encoder(
+            input_ids=full_input_ids,
+            attention_mask=full_attention_mask,
             return_dict=True,
-        )
-        return masked_mean_pool(self._layer_states(outputs, mask), mask)
-
-    def _center(self, targets: torch.Tensor) -> torch.Tensor:
-        momentum = self.config.target_center_momentum
-        if momentum <= 0.0:
-            return targets
-        batch_mean = targets.detach().mean(dim=0)
-        if self.training:
-            with torch.no_grad():
-                if not bool(self.target_center_ready):
-                    self.target_center.copy_(batch_mean)
-                    self.target_center_ready.fill_(True)
-                else:
-                    self.target_center.mul_(momentum).add_(
-                        batch_mean, alpha=1.0 - momentum
-                    )
-        return targets - self.target_center.to(targets.dtype)
+        ).last_hidden_state.float()
+        return F.layer_norm(hidden, hidden.shape[-1:])
 
     def forward(
         self,
         online_backbone: nn.Module,
         jepa_context_input_ids: torch.Tensor,
         jepa_context_attention_mask: torch.Tensor,
+        jepa_context_positions: torch.Tensor,
+        jepa_full_input_ids: torch.Tensor,
+        jepa_full_attention_mask: torch.Tensor,
         jepa_target_positions: torch.Tensor,
         jepa_target_mask: torch.Tensor,
-        jepa_full_input_ids: torch.Tensor | None = None,
-        jepa_full_attention_mask: torch.Tensor | None = None,
-        jepa_target_spans: torch.Tensor | None = None,
-        jepa_target_input_ids: torch.Tensor | None = None,
-        jepa_target_attention_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        valid = jepa_target_mask.bool()
-        if not valid.any() or not jepa_context_attention_mask.bool().any():
+        target_mask = jepa_target_mask.bool()  # (B, M, Lb)
+        block_valid = target_mask.any(dim=-1)  # (B, M)
+        if not block_valid.any():
             zero = self.zero_loss(jepa_context_input_ids)
-            return {
-                "predictive": zero,
-                "variance": zero,
-                "covariance": zero,
-                "total": zero,
-                "metrics": {},
-            }
+            return {"predictive": zero, "total": zero, "metrics": {}}
 
-        context_outputs = online_backbone(
+        context = online_backbone(
             input_ids=jepa_context_input_ids,
             attention_mask=jepa_context_attention_mask,
             return_dict=True,
-        )
+        ).last_hidden_state  # (B, Lc, D)
+
+        # One predictor row per valid (sample, block): context + that block.
+        sample_idx, block_idx = block_valid.nonzero(as_tuple=True)
         predicted = self.predictor(
-            context_outputs.last_hidden_state,
-            jepa_context_attention_mask,
-            jepa_target_positions,
-        )[valid].float()
+            context[sample_idx],
+            jepa_context_attention_mask[sample_idx],
+            jepa_context_positions[sample_idx],
+            jepa_target_positions[sample_idx, block_idx],
+            target_mask[sample_idx, block_idx],
+        )  # (N, Lb, D)
 
-        target_inputs = {
-            "jepa_full_input_ids": jepa_full_input_ids,
-            "jepa_full_attention_mask": jepa_full_attention_mask,
-            "jepa_target_spans": jepa_target_spans,
-            "jepa_target_input_ids": jepa_target_input_ids,
-            "jepa_target_attention_mask": jepa_target_attention_mask,
-        }
-        targets = self._encode_targets(valid, target_inputs)
-        targets = self._center(targets.float())
+        targets = self._encode_targets(jepa_full_input_ids, jepa_full_attention_mask)
+        positions = jepa_target_positions[sample_idx, block_idx]  # (N, Lb)
+        targets = targets[sample_idx.unsqueeze(-1), positions]  # (N, Lb, D)
+        mask = target_mask[sample_idx, block_idx]
 
-        result = self.objective(predicted, targets)
+        loss = latent_prediction_loss(predicted, targets, mask)
         with torch.no_grad():
-            cos = F.cosine_similarity(predicted, targets, dim=-1).mean()
-            target_std = (
-                targets.std(dim=0, unbiased=False).mean()
-                if targets.shape[0] > 1
-                else targets.new_zeros(())
-            )
-        result["metrics"] = {
-            "cos": cos,
-            "target_std": target_std,
-            "num_targets": valid.sum().float(),
+            pred_valid, target_valid = predicted[mask].float(), targets[mask]
+            metrics = {
+                "cos": F.cosine_similarity(pred_valid, target_valid, dim=-1).mean(),
+                "target_std": target_valid.std(dim=0, unbiased=False).mean(),
+                "num_targets": mask.sum().float(),
+            }
+        return {
+            "predictive": loss,
+            "total": self.config.loss_weight * loss,
+            "metrics": metrics,
         }
-        return result

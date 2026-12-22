@@ -142,19 +142,13 @@ See `train_gliznet/train.py` for detailed training configuration.
 
 ### Predictive (JEPA) Branch
 
-GliZNet supports an optional, training-only predictive representation branch:
-a text-only context encoder predicts the latent representation of hidden
-sentence/token spans using an EMA target encoder and a small Transformer
-predictor. The predictor and target encoder are discarded after training, so
-inference cost and architecture are unchanged.
+GliZNet supports an optional, training-only JEPA branch that follows I-JEPA
+(Assran et al., 2023) and V-JEPA 2.1 (Mur-Labadia et al., 2026) on token
+sequences. It never sees candidate labels, and the predictor and target encoder
+are discarded after training, so inference cost and architecture are unchanged.
 
 ```bash
-python -m train_gliznet.train \
-    --jepa_enabled \
-    --jepa_mask_unit sentence \
-    --jepa_mask_ratio 0.35 \
-    --jepa_loss_weight 0.2 \
-    --jepa_batch_fraction 0.25
+python -m train_gliznet.train --jepa_enabled --jepa_loss_weight 0.2 ...
 
 # Or use the ready-to-run multi-GPU script
 bash train_gliznet_jepa.sh
@@ -162,21 +156,22 @@ bash train_gliznet_jepa.sh
 
 How it works:
 
-- **Context**: each hidden span is replaced by one `[MASK]`; the predictor
-  queries that token's contextual hidden state (`--jepa_query_mode mask_token`).
-  `position` keeps the legacy behaviour (spans deleted, absolute-index query).
-- **Targets**: the EMA encoder reads the full unmasked text and each span is
-  mean-pooled (`--jepa_target_mode full`; `isolated` encodes spans alone).
-  Targets average the top `--jepa_target_layers` layers, are layer-normed, and
-  centred with a running mean (`--jepa_target_center_momentum`, 0 disables).
-- **Cost**: `--jepa_batch_fraction` runs the branch on the leading fraction of
-  every micro-batch. If no sample has a valid target, a differentiable zero
-  keeps predictor parameters visible to DDP.
-- **Monitoring**: `jepa/pred`, `jepa/cos`, `jepa/target_std`, `jepa/variance`,
-  `jepa/covariance` and `jepa/momentum` are logged with the training loss.
+- **Masking**: 4 contiguous target blocks, each 15-20% of the text (they may
+  overlap), and one context block covering 85-100% of the text minus all
+  target tokens.
+- **Context encoder**: the online GliZNet backbone reads only the visible tokens.
+- **Target encoder**: an EMA copy of the backbone (momentum 0.99925) reads the
+  full text; its layer-normed per-token outputs are the targets.
+- **Predictor**: a narrow transformer (width 384, 6 layers) over the projected
+  context states plus one shared mask token per target token, all with
+  sinusoidal embeddings of their original positions; it runs once per block.
+- **Loss**: L1 between predicted and target token latents, weighted by
+  `--jepa_loss_weight` and added to the classification loss.
+- **Monitoring**: `jepa/pred`, `jepa/cos`, `jepa/target_std`, `jepa/num_targets`
+  and `jepa/momentum` are logged with the training loss.
 
 See `train_gliznet/predictive/` for masking, the EMA target encoder, predictor,
-objectives, collator, and trainer callback.
+loss, collator, and trainer callback.
 
 ## 📁 Repository Structure
 

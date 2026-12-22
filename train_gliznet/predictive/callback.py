@@ -23,12 +23,5 @@ class PredictiveEMACallback(TrainerCallback):
         backbone = _extract_backbone(model)
         if backbone is None:
             return control
-        total_steps = (
-            state.max_steps if state.max_steps and state.max_steps > 0 else None
-        )
-        self.predictive.update_target_encoder(
-            backbone,
-            step=state.global_step,
-            total_steps=total_steps,
-        )
+        self.predictive.update_target_encoder(backbone)
         return control

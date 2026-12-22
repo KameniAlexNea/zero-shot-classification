@@ -63,8 +63,6 @@ class GliZNetTrainer(Trainer):
     def _record_jepa(self, jepa: dict) -> None:
         values = {
             "pred": jepa["predictive"],
-            "variance": jepa["variance"],
-            "covariance": jepa["covariance"],
             "total": jepa["total"],
             **jepa.get("metrics", {}),
         }
@@ -141,7 +139,7 @@ class GliZNetTrainer(Trainer):
             )
             self._warned_missing_jepa = True
         if predictive is not None and predictive_inputs is not None:
-            jepa = predictive.compute(unwrapped.backbone, predictive_inputs)
+            jepa = predictive(unwrapped.backbone, **predictive_inputs)
             loss = loss + jepa["total"]
             if model.training:
                 self._record_jepa(jepa)
