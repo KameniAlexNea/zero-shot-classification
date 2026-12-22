@@ -7,9 +7,8 @@
 #
 # Run with: bash train_gliznet_jepa.sh
 
-# Reduce allocator fragmentation. Without this, a small allocation can fail even
-# when enough memory is free (PyTorch reports it as "reserved but unallocated").
-export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+# No PYTORCH_CUDA_ALLOC_CONF=expandable_segments: virtual GPUs (e.g. H200-35C)
+# reject it with "CUDA driver error: operation not supported".
 
 # Generate timestamp for unique output directory
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
