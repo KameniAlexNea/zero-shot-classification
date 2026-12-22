@@ -224,16 +224,17 @@ class TestBackboneWeightIntegrity:
     MODEL_NAME = "bert-base-uncased"
 
     @pytest.fixture(scope="class")
-    def models(self):
+    @classmethod
+    def models(cls):
         from gliznet.tokenizer import GliZNETTokenizer
 
-        tokenizer = GliZNETTokenizer.from_pretrained(self.MODEL_NAME)
-        config = GliZNetConfig(backbone_model=self.MODEL_NAME)
+        tokenizer = GliZNETTokenizer.from_pretrained(cls.MODEL_NAME)
+        config = GliZNetConfig(backbone_model=cls.MODEL_NAME)
         gliznet = GliZNetForSequenceClassification.from_backbone_pretrained(
             config, tokenizer=tokenizer
         )
         gliznet.eval()
-        automodel = AutoModel.from_pretrained(self.MODEL_NAME)
+        automodel = AutoModel.from_pretrained(cls.MODEL_NAME)
         automodel.eval()
         return gliznet, automodel
 
