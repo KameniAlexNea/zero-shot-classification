@@ -22,6 +22,9 @@ class GliZNetPreTrainedModel(PreTrainedModel):
     config_class = GliZNetConfig
     base_model_prefix = "gliznet"
     supports_gradient_checkpointing = True
+    # forward() takes **_ but the loss is not normalised by num_items_in_batch;
+    # without this the HF Trainer skips dividing by gradient_accumulation_steps.
+    accepts_loss_kwargs = False
 
     def _init_weights(self, module):
         """Initialize weights using parent model's initialization."""

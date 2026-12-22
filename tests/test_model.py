@@ -607,6 +607,13 @@ class TestTrainerLoss:
             1 for p in trainer.model.parameters() if p.requires_grad
         )
 
+    def test_trainer_scales_loss_for_gradient_accumulation(self, tmp_path):
+        # forward() takes **_, so without accepts_loss_kwargs=False the Trainer
+        # assumes the loss is already normalised and skips dividing by the
+        # gradient accumulation steps (losses and gradients get summed).
+        trainer = self._make_trainer(tmp_path)
+        assert trainer.model_accepts_loss_kwargs is False
+
     def test_compute_loss_requires_loss_fn(self, tmp_path):
         from transformers import TrainingArguments
 
