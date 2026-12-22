@@ -21,8 +21,12 @@ MODEL_PATH="microsoft/deberta-v3-small"
 #
 # JEPA notes:
 # - The predictive branch is text-only and never sees candidate labels.
-# - jepa_batch_fraction runs the extra context+target forward passes on a
-#   deterministic subset of optimizer steps to bound training overhead.
+# - jepa_batch_fraction runs the extra context+target forward passes on the
+#   leading fraction of every micro-batch to bound training overhead.
+# - Each hidden span is replaced by one [MASK]; the predictor queries that
+#   token's hidden state (jepa_query_mode mask_token).
+# - Targets are span-pooled from the EMA encoding of the full text, averaged
+#   over the top-k layers, layer-normed, and centred (jepa_target_mode full).
 # - The EMA target encoder is updated after each optimizer step via a Trainer
 #   callback and stays frozen during backpropagation.
 #
@@ -57,20 +61,22 @@ nohup accelerate launch -m train_gliznet.train \
     --jepa_min_target_tokens 2 \
     --jepa_max_target_spans 4 \
     --jepa_max_length 512 \
-    --jepa_max_target_positions 512 \
     --jepa_predictor_layers 2 \
     --jepa_predictor_heads 8 \
     --jepa_predictor_hidden_size 512 \
     --jepa_predictor_dropout 0.1 \
-    --jepa_projection_dim 0 \
     --jepa_target_momentum_start 0.99 \
     --jepa_target_momentum_end 0.9999 \
     --jepa_loss_type cosine \
     --jepa_loss_weight 0.2 \
-    --jepa_variance_weight 0.1 \
-    --jepa_covariance_weight 0.01 \
+    --jepa_variance_weight 0.0 \
+    --jepa_covariance_weight 0.0 \
     --jepa_variance_gamma 1.0 \
     --jepa_batch_fraction 0.25 \
+    --jepa_query_mode mask_token \
+    --jepa_target_mode full \
+    --jepa_target_layers 3 \
+    --jepa_target_center_momentum 0.9 \
     \
     `# Data Configuration` \
     --dataset_path alexneakameni/ZSHOT-HARDSET-v2 \

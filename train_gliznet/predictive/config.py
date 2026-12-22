@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 
 VALID_MASK_UNITS = ("sentence", "token")
 VALID_LOSS_TYPES = ("cosine", "smooth_l1")
+VALID_QUERY_MODES = ("mask_token", "position")
+VALID_TARGET_MODES = ("full", "isolated")
 
 
 @dataclass
@@ -27,15 +29,33 @@ class PredictiveConfig:
     predictor_heads: int = 8
     predictor_hidden_size: int = 512
     predictor_dropout: float = 0.1
-    projection_dim: int | None = None
     target_momentum_start: float = 0.99
     target_momentum_end: float = 0.9999
     loss_type: str = "cosine"
     loss_weight: float = 0.2
-    variance_weight: float = 0.1
-    covariance_weight: float = 0.01
+    # VICReg terms on L2-normalised predictions scaled by sqrt(D); off by
+    # default because the classification loss and EMA already prevent collapse.
+    variance_weight: float = 0.0
+    covariance_weight: float = 0.0
     variance_gamma: float = 1.0
     batch_fraction: float = 0.25
+    # How the predictor locates each hidden span:
+    #   mask_token: each span is replaced by one [MASK] in the context and the
+    #               query is that token's contextual hidden state.
+    #   position:   spans are deleted and the query is a learned embedding of
+    #               the span centre index in the original text (legacy).
+    query_mode: str = "mask_token"
+    # How target latents are produced by the EMA encoder:
+    #   full:     encode the full unmasked text, mean-pool each span (I-JEPA).
+    #   isolated: encode each span alone (legacy).
+    target_mode: str = "full"
+    # Average the top-k EMA encoder layers as the target (data2vec).
+    target_layers: int = 1
+    # Parameter-free LayerNorm on each target layer before averaging.
+    target_layer_norm: bool = True
+    # EMA momentum of the running target centre subtracted before the loss;
+    # removes the direction shared by all targets. 0 disables centering.
+    target_center_momentum: float = 0.9
 
     def __post_init__(self):
         if self.hidden_size <= 0:
@@ -70,8 +90,6 @@ class PredictiveConfig:
             )
         if not 0.0 <= self.predictor_dropout < 1.0:
             raise ValueError("predictor_dropout must be in [0, 1)")
-        if self.projection_dim is not None and self.projection_dim <= 0:
-            raise ValueError("projection_dim must be a positive integer or None")
         if not 0.0 < self.target_momentum_start < 1.0:
             raise ValueError("target_momentum_start must be in (0, 1)")
         if not 0.0 < self.target_momentum_end < 1.0:
@@ -89,11 +107,23 @@ class PredictiveConfig:
             raise ValueError("variance_gamma must be positive")
         if not 0.0 < self.batch_fraction <= 1.0:
             raise ValueError("batch_fraction must be in (0, 1]")
+        if self.query_mode not in VALID_QUERY_MODES:
+            raise ValueError(
+                f"Unknown query_mode '{self.query_mode}'. Available: {VALID_QUERY_MODES}"
+            )
+        if self.target_mode not in VALID_TARGET_MODES:
+            raise ValueError(
+                f"Unknown target_mode '{self.target_mode}'. "
+                f"Available: {VALID_TARGET_MODES}"
+            )
+        if self.target_layers < 1:
+            raise ValueError("target_layers must be at least 1")
+        if not 0.0 <= self.target_center_momentum < 1.0:
+            raise ValueError("target_center_momentum must be in [0, 1)")
 
     @classmethod
     def from_args(cls, args, hidden_size: int) -> "PredictiveConfig":
         """Build from training ``PredictiveArgs`` and the backbone hidden size."""
-        projection_dim = args.jepa_projection_dim
         return cls(
             hidden_size=hidden_size,
             mask_ratio=args.jepa_mask_ratio,
@@ -107,7 +137,6 @@ class PredictiveConfig:
             predictor_heads=args.jepa_predictor_heads,
             predictor_hidden_size=args.jepa_predictor_hidden_size,
             predictor_dropout=args.jepa_predictor_dropout,
-            projection_dim=projection_dim if projection_dim > 0 else None,
             target_momentum_start=args.jepa_target_momentum_start,
             target_momentum_end=args.jepa_target_momentum_end,
             loss_type=args.jepa_loss_type,
@@ -116,6 +145,11 @@ class PredictiveConfig:
             covariance_weight=args.jepa_covariance_weight,
             variance_gamma=args.jepa_variance_gamma,
             batch_fraction=args.jepa_batch_fraction,
+            query_mode=args.jepa_query_mode,
+            target_mode=args.jepa_target_mode,
+            target_layers=args.jepa_target_layers,
+            target_layer_norm=args.jepa_target_layer_norm,
+            target_center_momentum=args.jepa_target_center_momentum,
         )
 
 
@@ -167,12 +201,6 @@ class PredictiveArgs:
     jepa_predictor_dropout: float = field(
         default=0.1, metadata={"help": "Dropout inside the predictor."}
     )
-    jepa_projection_dim: int = field(
-        default=0,
-        metadata={
-            "help": "Optional JEPA subspace dimension (0 = backbone hidden size)."
-        },
-    )
     jepa_target_momentum_start: float = field(
         default=0.99, metadata={"help": "Initial EMA momentum for the target encoder."}
     )
@@ -189,23 +217,52 @@ class PredictiveArgs:
         metadata={"help": "Weight of the latent prediction loss."},
     )
     jepa_variance_weight: float = field(
-        default=0.1,
+        default=0.0,
         metadata={"help": "Weight of the VICReg variance term."},
     )
     jepa_covariance_weight: float = field(
-        default=0.01,
+        default=0.0,
         metadata={"help": "Weight of the VICReg covariance term."},
     )
     jepa_variance_gamma: float = field(
         default=1.0,
-        metadata={"help": "Target per-dimension standard deviation for variance loss."},
+        metadata={
+            "help": "Target per-dimension std of sqrt(D)-scaled unit predictions "
+            "(1.0 = as spread as isotropic random vectors)."
+        },
     )
     jepa_batch_fraction: float = field(
         default=0.25,
         metadata={
-            "help": "Fraction of optimizer steps that run the predictive branch "
-            "(deterministic period, shared across ranks)."
+            "help": "Fraction of each micro-batch (leading samples) used by the "
+            "predictive branch. The branch runs on every step."
         },
+    )
+    jepa_query_mode: str = field(
+        default="mask_token",
+        metadata={
+            "help": "'mask_token': one [MASK] per hidden span, queried by its "
+            "hidden state. 'position': delete spans, query by original index."
+        },
+    )
+    jepa_target_mode: str = field(
+        default="full",
+        metadata={
+            "help": "'full': targets pooled from the EMA encoding of the full "
+            "text. 'isolated': each span encoded alone."
+        },
+    )
+    jepa_target_layers: int = field(
+        default=1,
+        metadata={"help": "Average the top-k EMA encoder layers as targets."},
+    )
+    jepa_target_layer_norm: bool = field(
+        default=True,
+        metadata={"help": "Parameter-free LayerNorm on target layers."},
+    )
+    jepa_target_center_momentum: float = field(
+        default=0.9,
+        metadata={"help": "EMA momentum of the running target centre (0 disables)."},
     )
 
     def to_config(self, hidden_size: int) -> PredictiveConfig | None:

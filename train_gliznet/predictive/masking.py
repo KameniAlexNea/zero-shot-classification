@@ -16,11 +16,22 @@ from .config import PredictiveConfig
 PREDICTIVE_KEYS = (
     "jepa_context_input_ids",
     "jepa_context_attention_mask",
+    "jepa_full_input_ids",
+    "jepa_full_attention_mask",
+    "jepa_target_spans",
     "jepa_target_input_ids",
     "jepa_target_attention_mask",
     "jepa_target_positions",
     "jepa_target_mask",
 )
+"""Fields produced for every sample, whatever the query/target mode.
+
+``jepa_target_positions`` is the query index: the ``[MASK]`` index in the
+context (``query_mode="mask_token"``) or the span centre index in the original
+text (``query_mode="position"``). ``jepa_target_spans`` holds ``[start, end)``
+in ``jepa_full_input_ids`` coordinates (used by ``target_mode="full"``);
+``jepa_target_input_ids`` holds each span alone (``target_mode="isolated"``).
+"""
 
 _SENTENCE_BREAK_RE = re.compile(r"[.!?]+(?:\s+|$)|\n+")
 _FALLBACK_SENTENCE_TOKENS = 12
@@ -89,7 +100,11 @@ def _sentence_token_spans(ids, offsets, text: str) -> list[tuple[int, int]]:
         return []
 
     sentence_of_token: list[int | None] = []
-    for start, _end in offsets:
+    for start, end in offsets:
+        # SentencePiece offsets include the leading space ("▁word" -> " word"),
+        # which belongs to the previous sentence span. Use the first visible char.
+        while start < end and text[start].isspace():
+            start += 1
         if start >= len(text):
             sentence_of_token.append(None)
             continue
@@ -165,11 +180,30 @@ def _select_token_target(
     return [(start, start + target_len)]
 
 
-def _invalid_example(ids: list[int]) -> dict[str, torch.Tensor]:
-    context_ids = torch.tensor(ids, dtype=torch.long)
+def _special_ids(tokenizer, config: PredictiveConfig) -> tuple[list, list, int | None]:
+    hf_tokenizer = _get_hf_tokenizer(tokenizer)
+    cls_id = getattr(hf_tokenizer, "cls_token_id", None)
+    sep_id = getattr(hf_tokenizer, "sep_token_id", None)
+    mask_id = getattr(hf_tokenizer, "mask_token_id", None)
+    if config.query_mode == "mask_token" and mask_id is None:
+        raise ValueError("query_mode='mask_token' requires a tokenizer mask token")
+    prefix = [cls_id] if cls_id is not None else []
+    suffix = [sep_id] if sep_id is not None else []
+    return prefix, suffix, mask_id
+
+
+def _long(values) -> torch.Tensor:
+    return torch.tensor(values, dtype=torch.long)
+
+
+def _invalid_example(ids: list[int], prefix: list, suffix: list) -> dict:
+    full = _long(prefix + ids + suffix)
     return {
-        "jepa_context_input_ids": context_ids,
-        "jepa_context_attention_mask": torch.ones_like(context_ids),
+        "jepa_context_input_ids": full.clone(),
+        "jepa_context_attention_mask": torch.ones_like(full),
+        "jepa_full_input_ids": full,
+        "jepa_full_attention_mask": torch.ones_like(full),
+        "jepa_target_spans": torch.zeros((0, 2), dtype=torch.long),
         "jepa_target_input_ids": torch.zeros((0, 0), dtype=torch.long),
         "jepa_target_attention_mask": torch.zeros((0, 0), dtype=torch.long),
         "jepa_target_positions": torch.zeros((0,), dtype=torch.long),
@@ -185,19 +219,21 @@ def build_predictive_example(
 ) -> dict[str, torch.Tensor]:
     """Build a text-only context/target masking example for the JEPA branch.
 
-    Returns leading-dimension-free tensors (one sample):
-        jepa_context_input_ids: (Lc,)
-        jepa_context_attention_mask: (Lc,)
-        jepa_target_input_ids: (K, Lt)
-        jepa_target_attention_mask: (K, Lt)
-        jepa_target_positions: (K,)  center token index in the original sequence
-        jepa_target_mask: (K,) bool  valid target span selector
+    Returns leading-dimension-free tensors (one sample), see ``PREDICTIVE_KEYS``:
+        jepa_context_input_ids / _attention_mask: (Lc,)
+        jepa_full_input_ids / _attention_mask:    (L,)   unmasked text
+        jepa_target_spans:                        (K, 2) [start, end) in full ids
+        jepa_target_input_ids / _attention_mask:  (K, Lt) each span alone
+        jepa_target_positions:                    (K,)   query index
+        jepa_target_mask:                         (K,)   valid target selector
     """
     rng = rng if rng is not None else random
-    ids, offsets = _tokenize_with_offsets(tokenizer, text, config.max_length)
+    prefix, suffix, mask_id = _special_ids(tokenizer, config)
+    max_text = config.max_length - len(prefix) - len(suffix)
+    ids, offsets = _tokenize_with_offsets(tokenizer, text, max_text)
     n_tokens = len(ids)
     if n_tokens < config.min_context_tokens + config.min_target_tokens:
-        return _invalid_example(ids)
+        return _invalid_example(ids, prefix, suffix)
 
     target_tokens = max(1, round(n_tokens * config.mask_ratio))
     target_spans: list[tuple[int, int]] = []
@@ -209,33 +245,43 @@ def build_predictive_example(
     if not target_spans:
         target_spans = _select_token_target(n_tokens, target_tokens, config, rng)
     if not target_spans:
-        return _invalid_example(ids)
+        return _invalid_example(ids, prefix, suffix)
+    target_spans = sorted(target_spans)
 
-    target_flags = torch.zeros(n_tokens, dtype=torch.bool)
+    # Context: hidden spans are replaced by one [MASK] each (mask_token) or
+    # deleted (position). Query index follows the same choice.
+    context = list(prefix)
+    query_positions = []
+    cursor = 0
     for start, end in target_spans:
-        target_flags[start:end] = True
+        context += ids[cursor:start]
+        if config.query_mode == "mask_token":
+            query_positions.append(len(context))
+            context.append(mask_id)
+        else:
+            query_positions.append((start + end - 1) // 2)
+        cursor = end
+    context += ids[cursor:] + suffix
+    context_tensor = _long(context)
 
-    context_ids = [
-        token for token, is_target in zip(ids, target_flags) if not is_target
-    ]
-    context_tensor = torch.tensor(context_ids, dtype=torch.long)
-
-    max_span_len = max(end - start for start, end in target_spans)
+    offset = len(prefix)
+    full_tensor = _long(prefix + ids + suffix)
     k = len(target_spans)
+    max_span_len = max(end - start for start, end in target_spans)
     target_ids = torch.zeros((k, max_span_len), dtype=torch.long)
     target_attention = torch.zeros((k, max_span_len), dtype=torch.long)
-    target_positions = torch.zeros(k, dtype=torch.long)
     for idx, (start, end) in enumerate(target_spans):
-        span_ids = ids[start:end]
-        target_ids[idx, : len(span_ids)] = torch.tensor(span_ids, dtype=torch.long)
-        target_attention[idx, : len(span_ids)] = 1
-        target_positions[idx] = (start + end - 1) // 2
+        target_ids[idx, : end - start] = _long(ids[start:end])
+        target_attention[idx, : end - start] = 1
 
     return {
         "jepa_context_input_ids": context_tensor,
         "jepa_context_attention_mask": torch.ones_like(context_tensor),
+        "jepa_full_input_ids": full_tensor,
+        "jepa_full_attention_mask": torch.ones_like(full_tensor),
+        "jepa_target_spans": _long([[s + offset, e + offset] for s, e in target_spans]),
         "jepa_target_input_ids": target_ids,
         "jepa_target_attention_mask": target_attention,
-        "jepa_target_positions": target_positions,
+        "jepa_target_positions": _long(query_positions),
         "jepa_target_mask": torch.ones(k, dtype=torch.bool),
     }

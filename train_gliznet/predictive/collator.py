@@ -7,8 +7,10 @@ from .masking import PREDICTIVE_KEYS, build_predictive_example
 
 __all__ = [
     "PREDICTIVE_KEYS",
+    "PredictiveTextTransform",
     "add_predictive_tokenization",
     "collate_predictive",
+    "collate_predictive_fields",
     "collate_predictive_single",
     "has_predictive_fields",
 ]
@@ -21,75 +23,72 @@ def _as_tensor(value, *, dtype=None) -> torch.Tensor:
     return tensor
 
 
+def _dtype_for(key: str) -> torch.dtype:
+    return torch.bool if key == "jepa_target_mask" else torch.long
+
+
+def _pad_stack(tensors: list[torch.Tensor], dtype: torch.dtype) -> torch.Tensor:
+    """Zero-pad tensors of equal rank to the per-dimension max and stack them."""
+    shape = [max(t.shape[d] for t in tensors) for d in range(tensors[0].dim())]
+    out = torch.zeros((len(tensors), *shape), dtype=dtype)
+    for idx, tensor in enumerate(tensors):
+        out[(idx, *(slice(0, size) for size in tensor.shape))] = tensor
+    return out
+
+
 def collate_predictive(
     samples: list[dict[str, torch.Tensor]],
 ) -> dict[str, torch.Tensor]:
-    """Pad predictive examples into a batch with a leading batch dimension."""
+    """Pad predictive examples into a batch with a leading batch dimension.
+
+    Sequence fields are padded along their length; per-target fields along the
+    target dimension (and span length). Padded targets have
+    ``jepa_target_mask == False``.
+    """
     if not samples:
         raise ValueError("collate_predictive requires at least one sample")
-
-    contexts = [
-        _as_tensor(sample["jepa_context_input_ids"], dtype=torch.long)
-        for sample in samples
-    ]
-    context_masks = [
-        _as_tensor(sample["jepa_context_attention_mask"], dtype=torch.long)
-        for sample in samples
-    ]
-    targets = [
-        _as_tensor(sample["jepa_target_input_ids"], dtype=torch.long)
-        for sample in samples
-    ]
-    target_masks = [
-        _as_tensor(sample["jepa_target_attention_mask"], dtype=torch.long)
-        for sample in samples
-    ]
-    positions = [
-        _as_tensor(sample["jepa_target_positions"], dtype=torch.long)
-        for sample in samples
-    ]
-    valid_masks = [
-        _as_tensor(sample["jepa_target_mask"], dtype=torch.bool) for sample in samples
-    ]
-
-    batch_size = len(samples)
-    max_context = max(context.shape[0] for context in contexts)
-    max_targets = max(target.shape[0] for target in targets)
-    max_target_len = max(target.shape[1] for target in targets)
-
-    context_ids = torch.zeros((batch_size, max_context), dtype=torch.long)
-    context_attention = torch.zeros((batch_size, max_context), dtype=torch.long)
-    target_ids = torch.zeros(
-        (batch_size, max_targets, max_target_len), dtype=torch.long
-    )
-    target_attention = torch.zeros(
-        (batch_size, max_targets, max_target_len), dtype=torch.long
-    )
-    target_positions = torch.zeros((batch_size, max_targets), dtype=torch.long)
-    target_valid = torch.zeros((batch_size, max_targets), dtype=torch.bool)
-
-    for idx in range(batch_size):
-        lc = contexts[idx].shape[0]
-        if lc:
-            context_ids[idx, :lc] = contexts[idx]
-            context_attention[idx, :lc] = context_masks[idx]
-        k = targets[idx].shape[0]
-        if k:
-            lt = targets[idx].shape[1]
-            if lt:
-                target_ids[idx, :k, :lt] = targets[idx]
-                target_attention[idx, :k, :lt] = target_masks[idx]
-            target_positions[idx, :k] = positions[idx]
-            target_valid[idx, :k] = valid_masks[idx]
-
     return {
-        "jepa_context_input_ids": context_ids,
-        "jepa_context_attention_mask": context_attention,
-        "jepa_target_input_ids": target_ids,
-        "jepa_target_attention_mask": target_attention,
-        "jepa_target_positions": target_positions,
-        "jepa_target_mask": target_valid,
+        key: _pad_stack(
+            [_as_tensor(sample[key], dtype=_dtype_for(key)) for sample in samples],
+            _dtype_for(key),
+        )
+        for key in PREDICTIVE_KEYS
     }
+
+
+class PredictiveTextTransform:
+    """Text feature builder: batch of texts -> batched JEPA fields.
+
+    Plugged into ``add_tokenized_function(text_feature_builders=[...])`` so it
+    sees the same augmented texts as the classifier, without the data pipeline
+    knowing about JEPA. A class (not a closure) so DataLoader workers can
+    pickle it under any start method.
+    """
+
+    def __init__(self, tokenizer, config: PredictiveConfig):
+        self.tokenizer = tokenizer
+        self.config = config
+
+    def __call__(self, texts: list[str]) -> dict[str, torch.Tensor]:
+        return collate_predictive(
+            [
+                build_predictive_example(text, self.tokenizer, self.config)
+                for text in texts
+            ]
+        )
+
+
+def collate_predictive_fields(batch) -> dict[str, torch.Tensor]:
+    """Field collator for ``GliZNetCollator``: JEPA fields or ``{}`` if absent.
+
+    Accepts either a list of per-sample dicts or an already-batched dict
+    (the ``with_transform`` fast path).
+    """
+    if isinstance(batch, dict):
+        return collate_predictive_single(batch) if has_predictive_fields(batch) else {}
+    if batch and all(has_predictive_fields(item) for item in batch):
+        return collate_predictive(batch)
+    return {}
 
 
 def add_predictive_tokenization(
@@ -111,12 +110,8 @@ def add_predictive_tokenization(
             "predictive target fields have variable shapes across samples."
         )
 
-    def transform(examples):
-        texts = examples[text_column]
-        samples = [build_predictive_example(text, tokenizer, config) for text in texts]
-        return collate_predictive(samples)
-
-    return hf_dataset.with_transform(transform)
+    build = PredictiveTextTransform(tokenizer, config)
+    return hf_dataset.with_transform(lambda examples: build(examples[text_column]))
 
 
 def has_predictive_fields(sample: dict) -> bool:
@@ -129,6 +124,5 @@ def collate_predictive_single(sample: dict) -> dict[str, torch.Tensor]:
     for key in PREDICTIVE_KEYS:
         if key not in sample:
             continue
-        dtype = torch.bool if key == "jepa_target_mask" else torch.long
-        result[key] = _as_tensor(sample[key], dtype=dtype)
+        result[key] = _as_tensor(sample[key], dtype=_dtype_for(key))
     return result

@@ -9,9 +9,14 @@ from .config import PredictiveConfig
 class TargetLatentPredictor(nn.Module):
     """Predict target-span latent representations from text-only context.
 
-    A small Transformer decoder uses learned target queries (one per target
-    slot plus a positional embedding) to cross-attend over the online context
-    encoder hidden states.
+    A small Transformer decoder cross-attends over the online context encoder
+    hidden states. Each query is a learned slot embedding plus a locator:
+
+    * ``query_mode="mask_token"``: the projected hidden state of the ``[MASK]``
+      that replaced the span. The encoder places it in context, so no absolute
+      position table is needed.
+    * ``query_mode="position"``: a learned embedding of the span centre index in
+      the original text (legacy).
     """
 
     def __init__(self, config: PredictiveConfig):
@@ -19,12 +24,16 @@ class TargetLatentPredictor(nn.Module):
         self.config = config
         self.max_target_spans = config.max_target_spans
         self.max_target_positions = config.max_target_positions
+        self.query_mode = config.query_mode
         hidden = config.predictor_hidden_size
-        out_dim = config.projection_dim or config.hidden_size
+        out_dim = config.hidden_size
 
         self.input_projection = nn.Linear(config.hidden_size, hidden)
         self.target_queries = nn.Embedding(config.max_target_spans, hidden)
-        self.position_embedding = nn.Embedding(config.max_target_positions, hidden)
+        if self.query_mode == "position":
+            self.position_embedding = nn.Embedding(config.max_target_positions, hidden)
+        else:
+            self.position_embedding = None
         decoder_layer = nn.TransformerDecoderLayer(
             d_model=hidden,
             nhead=config.predictor_heads,
@@ -65,10 +74,14 @@ class TargetLatentPredictor(nn.Module):
 
         slots = torch.arange(num_targets, device=target_positions.device)
         slots = slots % self.max_target_spans
-        position_ids = target_positions.clamp(0, self.max_target_positions - 1)
-        queries = self.target_queries(slots).unsqueeze(0) + self.position_embedding(
-            position_ids
-        )
+        queries = self.target_queries(slots).unsqueeze(0)
+        if self.position_embedding is None:
+            index = target_positions.clamp(0, memory.shape[1] - 1)
+            index = index.unsqueeze(-1).expand(-1, -1, memory.shape[-1])
+            queries = queries + memory.gather(1, index)
+        else:
+            position_ids = target_positions.clamp(0, self.max_target_positions - 1)
+            queries = queries + self.position_embedding(position_ids)
 
         decoded = self.decoder(
             tgt=queries,

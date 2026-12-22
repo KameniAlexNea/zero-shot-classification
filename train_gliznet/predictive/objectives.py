@@ -38,7 +38,14 @@ class LatentPredictionLoss(nn.Module):
 
 
 class VICRegRegularizer(nn.Module):
-    """Variance and covariance regularization on predicted embeddings."""
+    """Variance and covariance regularization on predicted embeddings.
+
+    Embeddings are L2-normalised and scaled by ``sqrt(D)`` first. The
+    prediction loss is cosine (scale-free), so on raw outputs the predictor
+    could satisfy the variance hinge just by growing its output norm. After
+    normalisation only the *direction* spread counts, and ``gamma = 1`` means
+    "as spread as isotropic random vectors" (per-dimension std ~ 1).
+    """
 
     def __init__(self, config: PredictiveConfig):
         super().__init__()
@@ -59,6 +66,7 @@ class VICRegRegularizer(nn.Module):
             zero = (embeddings * 0.0).sum()
             return {"variance": zero, "covariance": zero}
 
+        embeddings = F.normalize(embeddings, p=2, dim=-1) * embeddings.shape[-1] ** 0.5
         std = embeddings.std(dim=0, unbiased=False)
         variance = F.relu(self.gamma - std).pow(2).mean()
 
