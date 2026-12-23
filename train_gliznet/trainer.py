@@ -60,6 +60,20 @@ class GliZNetTrainer(Trainer):
     def predictive(self) -> torch.nn.Module | None:
         return getattr(self.model, "predictive", None)
 
+    def save_inference_model(self, output_dir: str) -> None:
+        """Save the model without the training-only JEPA branch.
+
+        Training checkpoints keep ``predictive`` (predictor + EMA target);
+        the exported classifier must not carry it.
+        """
+        model = self.accelerator.unwrap_model(self.model)
+        predictive = model._modules.pop("predictive", None)
+        try:
+            self.save_model(output_dir)
+        finally:
+            if predictive is not None:
+                model.add_module("predictive", predictive)
+
     def _record_jepa(self, jepa: dict) -> None:
         values = {
             "pred": jepa["predictive"],

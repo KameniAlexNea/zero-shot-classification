@@ -380,7 +380,7 @@ def main():
     final_model_path = os.path.join(training_args.output_dir, "final_model")
     logger.info(f"Saving final model to {final_model_path}...")
     os.makedirs(final_model_path, exist_ok=True)
-    trainer.save_model(final_model_path)
+    trainer.save_inference_model(final_model_path)
     tokenizer.save_pretrained(final_model_path)
     logger.info("✓ Model and tokenizer saved successfully")
 

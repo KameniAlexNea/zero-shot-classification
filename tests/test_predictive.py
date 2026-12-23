@@ -438,6 +438,25 @@ class TestTrainerIntegration:
             for p in trainer.predictive.predictor.parameters()
         )
 
+    def test_inference_export_excludes_jepa_branch(self, tmp_path):
+        from safetensors.torch import load_file
+
+        from tests.test_model import _make_model
+
+        trainer = self._make_trainer(tmp_path)
+        export_dir = tmp_path / "final_model"
+        trainer.save_inference_model(str(export_dir))
+
+        exported = set(load_file(str(export_dir / "model.safetensors")))
+        classifier = set(_make_model().state_dict())
+        assert not any(k.startswith("predictive.") for k in exported)
+        # Everything the plain classifier needs is there; the only extras are
+        # the loss_fn parameters, which the trainer saves by design.
+        assert classifier <= exported
+        assert all(k.startswith("loss_fn.") for k in exported - classifier)
+        # The branch stays attached for training checkpoints.
+        assert trainer.predictive is not None
+
     def test_jepa_metrics_are_logged_and_reset(self, tmp_path):
         from tests.test_model import ATTN, INPUT_IDS, LABELS, LMASK
 
