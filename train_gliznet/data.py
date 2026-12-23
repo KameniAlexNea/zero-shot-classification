@@ -7,6 +7,7 @@ compared to the original HuggingFace datasets approach.
 
 import os
 import random
+from collections.abc import Callable, Sequence
 
 import datasets
 import torch
@@ -16,6 +17,13 @@ from gliznet.tokenizer import GliZNETTokenizer
 
 from .augmentation import AugmentationPipeline, LabelAugmentationPipeline, LabelLimit
 from .training_config import LabelName
+
+TextFeatureBuilder = Callable[[list[str]], dict[str, torch.Tensor]]
+"""Maps a batch of (augmented) texts to extra batched fields, e.g. JEPA inputs."""
+
+FieldCollator = Callable[[list[dict] | dict], dict[str, torch.Tensor]]
+"""Collates extra fields from per-sample dicts or an already-batched dict;
+returns ``{}`` when its fields are absent."""
 
 
 def load_dataset(
@@ -142,6 +150,7 @@ def add_tokenized_function(
     mask_token_id: int | None = None,
     reconstruction_corruption_rate: float = 0.0,
     vocab_size: int | None = None,
+    text_feature_builders: Sequence[TextFeatureBuilder] = (),
 ) -> datasets.Dataset:
     """Tokenize the HuggingFace dataset using the GliZNETTokenizer.
 
@@ -156,10 +165,19 @@ def add_tokenized_function(
         as_transform: If True, apply as lazy transform; if False, map eagerly
         augmentation_pipeline: Optional AugmentationPipeline to apply to text (training only)
         label_augmentation_pipeline: Optional LabelAugmentationPipeline to apply to labels
+        text_feature_builders: Callables receiving the batch's augmented texts
+            and returning extra batched fields (e.g. ``PredictiveTextTransform``).
+            They see exactly the text the classifier sees.
 
     Returns:
         Tokenized dataset
     """
+    if text_feature_builders and not as_transform:
+        raise ValueError(
+            "text_feature_builders require as_transform=True: their fields may "
+            "have variable shapes and must be rebuilt for each augmented text."
+        )
+
     # Default label augmentation: just LabelLimit (same behavior as before)
     if label_augmentation_pipeline is None:
         label_augmentation_pipeline = LabelAugmentationPipeline(
@@ -175,6 +193,7 @@ def add_tokenized_function(
         # Prepare (text, labels) tuples for tokenizer
         tokenizer_inputs = []
         labels_batch = []
+        augmented_texts = []
 
         for text, raw_texts, raw_ints in zip(texts, raw_texts_batch, raw_ints_batch):
             # Apply text augmentation pipeline if provided
@@ -186,6 +205,7 @@ def add_tokenized_function(
 
             tokenizer_inputs.append((text, label_texts))
             labels_batch.append(torch.tensor(label_ints, dtype=torch.float32))
+            augmented_texts.append(text)
 
         # Tokenize all examples in batch
         tokenized: dict[str, torch.Tensor] = tokenizer(
@@ -235,6 +255,8 @@ def add_tokenized_function(
         if reconstruction_targets is not None:
             result["reconstruction_targets"] = reconstruction_targets
             result["reconstruction_mask"] = reconstruction_mask
+        for build in text_feature_builders:
+            result.update(build(augmented_texts))
         return result
 
     if as_transform:
@@ -250,11 +272,13 @@ def add_tokenized_function(
     )
 
 
-def collate_fn(batch: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
-    """Collate function for batching samples.
+def _collate_core(
+    batch: list[dict[str, torch.Tensor]] | dict,
+) -> dict[str, torch.Tensor]:
+    """Collate the classification (and reconstruction) fields.
 
     Args:
-        batch: List of tokenized samples
+        batch: List of tokenized samples, or an already-batched dict
 
     Returns:
         Batched tensors with proper padding
@@ -333,3 +357,26 @@ def collate_fn(batch: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
         result["reconstruction_targets"] = reconstruction_targets
         result["reconstruction_mask"] = reconstruction_mask
     return result
+
+
+class GliZNetCollator:
+    """Batch collator: core GliZNet fields plus optional extra field collators.
+
+    A class (not a closure) so DataLoader workers can pickle it.
+
+    Example:
+        ``GliZNetCollator([collate_predictive_fields])`` adds JEPA inputs.
+    """
+
+    def __init__(self, field_collators: Sequence[FieldCollator] = ()):
+        self.field_collators = tuple(field_collators)
+
+    def __call__(self, batch) -> dict[str, torch.Tensor]:
+        result = _collate_core(batch)
+        for collate in self.field_collators:
+            result.update(collate(batch))
+        return result
+
+
+collate_fn = GliZNetCollator()
+"""Default collator without extra fields (backward compatible)."""

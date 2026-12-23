@@ -115,6 +115,54 @@ def test_corrupt_label_tokens():
     assert (corrupted[mask] == 99).any()
 
 
+def test_tokenized_dataset_with_predictive_fields():
+    from train_gliznet.data import GliZNetCollator
+    from train_gliznet.predictive import (
+        PredictiveConfig,
+        PredictiveTextTransform,
+        collate_predictive_fields,
+    )
+
+    hf_data = Dataset.from_dict(
+        {
+            "text": [
+                "Alpha beta gamma. Delta epsilon zeta.",
+                "One two three. Four five six.",
+            ],
+            LabelName.ltext: [["a"], ["b", "c"]],
+            LabelName.lint: [[1], [0, 1]],
+        }
+    )
+    tokenizer = GliZNETTokenizer.from_pretrained(
+        "bert-base-uncased", model_max_length=128
+    )
+    predictive_config = PredictiveConfig(
+        hidden_size=8,
+        min_context_tokens=2,
+        max_length=64,
+        predictor_hidden_size=16,
+        predictor_heads=2,
+        predictor_layers=1,
+    )
+    tokenized = add_tokenized_function(
+        hf_dataset=hf_data,
+        tokenizer=tokenizer,
+        shuffle_labels=False,
+        text_feature_builders=[PredictiveTextTransform(tokenizer, predictive_config)],
+    )
+    item = tokenized[0]
+    assert "jepa_context_input_ids" in item
+    assert item["jepa_target_mask"].any()
+
+    # The default collator ignores JEPA fields; the JEPA collator adds them.
+    assert "jepa_context_input_ids" not in collate_fn([tokenized[0], tokenized[1]])
+    collator = GliZNetCollator([collate_predictive_fields])
+    batch = collator([tokenized[0], tokenized[1]])
+    assert batch["jepa_context_input_ids"].shape[0] == 2
+    assert batch["jepa_target_positions"].shape[0] == 2
+    assert batch["jepa_target_mask"].dtype == torch.bool
+
+
 def test_collate_with_reconstruction_fields():
     item0 = {
         "input_ids": torch.tensor([1, 2, 3, 4]),
@@ -140,3 +188,43 @@ def test_collate_with_reconstruction_fields():
     assert out["reconstruction_targets"][1, 3].item() == -100
     assert out["reconstruction_mask"][1, 3].item() is False
     assert out["reconstruction_mask"].dtype == torch.bool
+
+
+def test_text_feature_builder_sees_augmented_text():
+    seen = []
+
+    def builder(texts):
+        seen.extend(texts)
+        return {"extra": torch.zeros(len(texts))}
+
+    hf_data = Dataset.from_dict(
+        {"text": ["hello world"], LabelName.ltext: [["a"]], LabelName.lint: [[1]]}
+    )
+    tokenizer = GliZNETTokenizer.from_pretrained(
+        "bert-base-uncased", model_max_length=64
+    )
+    tokenized = add_tokenized_function(
+        hf_dataset=hf_data,
+        tokenizer=tokenizer,
+        shuffle_labels=False,
+        augmentation_pipeline=lambda text: text.upper(),
+        text_feature_builders=[builder],
+    )
+    assert "extra" in tokenized[0]
+    assert seen == ["HELLO WORLD"]
+
+
+def test_text_feature_builders_require_transform():
+    hf_data = Dataset.from_dict(
+        {"text": ["x"], LabelName.ltext: [["a"]], LabelName.lint: [[1]]}
+    )
+    tokenizer = GliZNETTokenizer.from_pretrained(
+        "bert-base-uncased", model_max_length=64
+    )
+    with pytest.raises(ValueError, match="as_transform"):
+        add_tokenized_function(
+            hf_dataset=hf_data,
+            tokenizer=tokenizer,
+            as_transform=False,
+            text_feature_builders=[lambda texts: {}],
+        )

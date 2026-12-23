@@ -140,6 +140,39 @@ published `gliznet` model package.
 
 See `train_gliznet/train.py` for detailed training configuration.
 
+### Predictive (JEPA) Branch
+
+GliZNet supports an optional, training-only JEPA branch that follows I-JEPA
+(Assran et al., 2023) and V-JEPA 2.1 (Mur-Labadia et al., 2026) on token
+sequences. It never sees candidate labels, and the predictor and target encoder
+are discarded after training, so inference cost and architecture are unchanged.
+
+```bash
+python -m train_gliznet.train --jepa_enabled --jepa_loss_weight 0.2 ...
+
+# Or use the ready-to-run multi-GPU script
+bash train_gliznet_jepa.sh
+```
+
+How it works:
+
+- **Masking**: 4 contiguous target blocks, each 15-20% of the text (they may
+  overlap), and one context block covering 85-100% of the text minus all
+  target tokens.
+- **Context encoder**: the online GliZNet backbone reads only the visible tokens.
+- **Target encoder**: an EMA copy of the backbone (momentum 0.99925) reads the
+  full text; its layer-normed per-token outputs are the targets.
+- **Predictor**: a narrow transformer (width 384, 6 layers) over the projected
+  context states plus one shared mask token per target token, all with
+  sinusoidal embeddings of their original positions; it runs once per block.
+- **Loss**: L1 between predicted and target token latents, weighted by
+  `--jepa_loss_weight` and added to the classification loss.
+- **Monitoring**: `jepa/pred`, `jepa/cos`, `jepa/target_std`, `jepa/num_targets`
+  and `jepa/momentum` are logged with the training loss.
+
+See `train_gliznet/predictive/` for masking, the EMA target encoder, predictor,
+loss, collator, and trainer callback.
+
 ## 📁 Repository Structure
 
 ```
@@ -154,11 +187,13 @@ train_gliznet/            # Training package (excluded from published distributi
 ├── losses.py            # Training loss modules
 ├── data.py              # Data loading, tokenization and collation
 ├── augmentation/        # Text and label augmentations
+├── predictive/          # Training-only JEPA branch (masking, EMA, predictor, losses)
 ├── config/              # Training arguments and extra dataset loaders
 ├── metrics.py           # Evaluation metrics
 └── trainer.py           # Custom Trainer with discriminative learning rates
 
 train_gliznet.sh          # Multi-GPU training script
+train_gliznet_jepa.sh     # Multi-GPU training script with the JEPA branch enabled
 ```
 
 ## 🔧 Configuration

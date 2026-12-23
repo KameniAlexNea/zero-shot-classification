@@ -224,16 +224,17 @@ class TestBackboneWeightIntegrity:
     MODEL_NAME = "bert-base-uncased"
 
     @pytest.fixture(scope="class")
-    def models(self):
+    @classmethod
+    def models(cls):
         from gliznet.tokenizer import GliZNETTokenizer
 
-        tokenizer = GliZNETTokenizer.from_pretrained(self.MODEL_NAME)
-        config = GliZNetConfig(backbone_model=self.MODEL_NAME)
+        tokenizer = GliZNETTokenizer.from_pretrained(cls.MODEL_NAME)
+        config = GliZNetConfig(backbone_model=cls.MODEL_NAME)
         gliznet = GliZNetForSequenceClassification.from_backbone_pretrained(
             config, tokenizer=tokenizer
         )
         gliznet.eval()
-        automodel = AutoModel.from_pretrained(self.MODEL_NAME)
+        automodel = AutoModel.from_pretrained(cls.MODEL_NAME)
         automodel.eval()
         return gliznet, automodel
 
@@ -605,6 +606,13 @@ class TestTrainerLoss:
         assert n_optimizer_params == sum(
             1 for p in trainer.model.parameters() if p.requires_grad
         )
+
+    def test_trainer_scales_loss_for_gradient_accumulation(self, tmp_path):
+        # forward() takes **_, so without accepts_loss_kwargs=False the Trainer
+        # assumes the loss is already normalised and skips dividing by the
+        # gradient accumulation steps (losses and gradients get summed).
+        trainer = self._make_trainer(tmp_path)
+        assert trainer.model_accepts_loss_kwargs is False
 
     def test_compute_loss_requires_loss_fn(self, tmp_path):
         from transformers import TrainingArguments

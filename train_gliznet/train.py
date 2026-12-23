@@ -19,9 +19,15 @@ from train_gliznet.augmentation import (
 )
 from train_gliznet.config.args import ModelArgs
 from train_gliznet.config.training_data import additional_datasets
-from train_gliznet.data import add_tokenized_function, collate_fn, load_dataset
+from train_gliznet.data import GliZNetCollator, add_tokenized_function, load_dataset
 from train_gliznet.losses import GliZNetLoss, GliZNetLossConfig
 from train_gliznet.metrics import compute_metrics
+from train_gliznet.predictive import (
+    PredictiveArgs,
+    PredictiveModule,
+    PredictiveTextTransform,
+    collate_predictive_fields,
+)
 from train_gliznet.trainer import GliZNetTrainer
 from train_gliznet.training_config import GliZNetDataConfig
 
@@ -103,6 +109,21 @@ def add_additional_ds(
     return ds
 
 
+def resolve_predictive_loss_conflict(
+    model_args: ModelArgs, predictive_enabled: bool
+) -> None:
+    """Disable boundary-window reconstruction when JEPA prediction is enabled."""
+    if not predictive_enabled or "reconstruction" not in model_args.losses:
+        return
+    if model_args.label_reconstruction_weight > 0:
+        logger.warning(
+            "JEPA predictive learning replaces boundary-window label "
+            "reconstruction; disabling reconstruction for this run."
+        )
+    model_args.losses = [name for name in model_args.losses if name != "reconstruction"]
+    model_args.label_reconstruction_weight = 0.0
+
+
 def seed_everything(seed: int = 42):
     """Set random seed for reproducibility."""
     import random
@@ -117,9 +138,11 @@ def seed_everything(seed: int = 42):
 def main():
     logger.info(f"Starting GliZNet training process (PID: {os.getpid()})")
 
-    parser = HfArgumentParser((ModelArgs, TrainingArguments))
-    args: tuple[ModelArgs, TrainingArguments] = parser.parse_args_into_dataclasses()
-    model_args, training_args = args
+    parser = HfArgumentParser((ModelArgs, TrainingArguments, PredictiveArgs))
+    args: tuple[ModelArgs, TrainingArguments, PredictiveArgs] = (
+        parser.parse_args_into_dataclasses()
+    )
+    model_args, training_args, predictive_args = args
 
     # Set random seeds for reproducibility
     seed_everything(training_args.data_seed)
@@ -141,6 +164,13 @@ def main():
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Model parameters: {model.num_parameters():,}")
+
+    predictive_config = predictive_args.to_config(
+        hidden_size=model.config.backbone_config.hidden_size
+    )
+    resolve_predictive_loss_conflict(model_args, predictive_config is not None)
+    if predictive_config is not None:
+        logger.info(f"Predictive JEPA config: {predictive_config}")
 
     # Create data configuration
     data_config = GliZNetDataConfig(
@@ -181,7 +211,16 @@ def main():
         min_label_length=data_config.min_label_length,
     )
     train_data = datasets.concatenate_datasets([train_data_base, train_data_fixed])
-    train_data.shuffle(seed=training_args.data_seed, writer_batch_size=50000)
+    # shuffle() returns a new dataset; the result must be kept.
+    train_data = train_data.shuffle(
+        seed=training_args.data_seed, writer_batch_size=50000
+    )
+    if 0 < model_args.max_train_samples < len(train_data):
+        train_data = train_data.select(range(model_args.max_train_samples))
+    if 0 < model_args.max_eval_samples < len(val_data):
+        val_data = val_data.shuffle(seed=training_args.data_seed).select(
+            range(model_args.max_eval_samples)
+        )
     size_before = len(train_data)
     if model_args.use_additional_datasets and model_args.max_extended_ds_size > 0:
         train_data = add_additional_ds(
@@ -236,6 +275,11 @@ def main():
         mask_token_id=(tokenizer.mask_token_id if reconstruction_enabled else None),
         reconstruction_corruption_rate=model_args.reconstruction_corruption_rate,
         vocab_size=len(tokenizer.tokenizer),
+        text_feature_builders=(
+            [PredictiveTextTransform(tokenizer, predictive_config)]
+            if predictive_config is not None
+            else []
+        ),
     )
 
     val_dataset = add_tokenized_function(
@@ -285,14 +329,28 @@ def main():
     loss_fn = GliZNetLoss.from_config(loss_config)
     logger.info(f"Loss config: {loss_config}")
 
+    predictive_module = None
+    if predictive_config is not None:
+        predictive_module = PredictiveModule(
+            online_backbone=model.backbone, config=predictive_config
+        )
+        logger.info("Predictive JEPA branch enabled (training-only).")
+
+    # One collator for train and eval: JEPA fields only exist in the train split
+    # and collate_predictive_fields returns {} when they are absent.
+    data_collator = GliZNetCollator(
+        [collate_predictive_fields] if predictive_config is not None else []
+    )
+
     trainer = GliZNetTrainer(
         model=model,
         loss_fn=loss_fn,
+        predictive=predictive_module,
         processing_class=tokenizer.tokenizer,
         args=training_args,
         train_dataset=train_dataset,
         eval_dataset=val_dataset,
-        data_collator=collate_fn,
+        data_collator=data_collator,
         callbacks=callbacks,
         compute_metrics=metrics,
     )
@@ -304,14 +362,6 @@ def main():
     logger.info(f"Batch size per device: {training_args.per_device_train_batch_size}")
     logger.info(f"Learning rate: {training_args.learning_rate}")
     logger.info("=" * 60)
-
-    # Save final model
-    final_model_path = os.path.join(training_args.output_dir, "init_model")
-    logger.info(f"Saving initial model to {final_model_path}...")
-    os.makedirs(final_model_path, exist_ok=True)
-    model.save_pretrained(final_model_path)
-    tokenizer.save_pretrained(final_model_path)
-    logger.info("✓ Model and tokenizer saved successfully")
 
     try:
         trainer.train()
@@ -330,7 +380,7 @@ def main():
     final_model_path = os.path.join(training_args.output_dir, "final_model")
     logger.info(f"Saving final model to {final_model_path}...")
     os.makedirs(final_model_path, exist_ok=True)
-    trainer.save_model(final_model_path)
+    trainer.save_inference_model(final_model_path)
     tokenizer.save_pretrained(final_model_path)
     logger.info("✓ Model and tokenizer saved successfully")
 

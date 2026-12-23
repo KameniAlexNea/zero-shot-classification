@@ -10,6 +10,11 @@ classifier learning rates.
 
 import torch
 from transformers import Trainer
+from transformers.utils import logging
+
+logger = logging.get_logger(__name__)
+
+from train_gliznet.predictive import PredictiveEMACallback, pop_predictive_inputs
 
 HEAD_LR_MULTIPLIER = 10.0
 """Head parameters get `lr * HEAD_LR_MULTIPLIER`."""
@@ -24,7 +29,13 @@ class GliZNetTrainer(Trainer):
     and saved alongside the model.
     """
 
-    def __init__(self, *args, loss_fn: torch.nn.Module | None = None, **kwargs):
+    def __init__(
+        self,
+        *args,
+        loss_fn: torch.nn.Module | None = None,
+        predictive: torch.nn.Module | None = None,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         # The pure GliZNet model forward has no `labels` parameter, so Trainer's
         # signature inspection cannot discover it. Tell Trainer that batches carry
@@ -33,10 +44,59 @@ class GliZNetTrainer(Trainer):
             self.label_names = ["labels"]
         if loss_fn is not None:
             self.model.add_module("loss_fn", loss_fn)
+        if predictive is not None:
+            self.model.add_module("predictive", predictive)
+            self.add_callback(PredictiveEMACallback(predictive))
+        # Detached JEPA metrics summed over micro-batches since the last log.
+        self._jepa_log_sums: dict[str, torch.Tensor] = {}
+        self._jepa_log_count = 0
+        self._warned_missing_jepa = False
 
     @property
     def loss_fn(self) -> torch.nn.Module | None:
         return getattr(self.model, "loss_fn", None)
+
+    @property
+    def predictive(self) -> torch.nn.Module | None:
+        return getattr(self.model, "predictive", None)
+
+    def save_inference_model(self, output_dir: str) -> None:
+        """Save the model without the training-only JEPA branch.
+
+        Training checkpoints keep ``predictive`` (predictor + EMA target);
+        the exported classifier must not carry it.
+        """
+        model = self.accelerator.unwrap_model(self.model)
+        predictive = model._modules.pop("predictive", None)
+        try:
+            self.save_model(output_dir)
+        finally:
+            if predictive is not None:
+                model.add_module("predictive", predictive)
+
+    def _record_jepa(self, jepa: dict) -> None:
+        values = {
+            "pred": jepa["predictive"],
+            "total": jepa["total"],
+            **jepa.get("metrics", {}),
+        }
+        for key, value in values.items():
+            value = value.detach().float()
+            prev = self._jepa_log_sums.get(key)
+            self._jepa_log_sums[key] = value if prev is None else prev + value
+        self._jepa_log_count += 1
+
+    def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
+        # Only training logs carry "loss"; eval logs are left untouched.
+        if self._jepa_log_count and "loss" in logs:
+            for key, value in self._jepa_log_sums.items():
+                logs[f"jepa/{key}"] = round((value / self._jepa_log_count).item(), 6)
+            predictive = self.predictive
+            if predictive is not None:
+                logs["jepa/momentum"] = predictive.target_encoder.momentum
+            self._jepa_log_sums = {}
+            self._jepa_log_count = 0
+        super().log(logs, start_time)
 
     def compute_loss(
         self, model, inputs, return_outputs=False, num_items_in_batch=None
@@ -44,6 +104,7 @@ class GliZNetTrainer(Trainer):
         labels = inputs.pop("labels", None)
         reconstruction_targets = inputs.pop("reconstruction_targets", None)
         reconstruction_mask = inputs.pop("reconstruction_mask", None)
+        predictive_inputs = pop_predictive_inputs(inputs)
         attention_mask = inputs["attention_mask"]
 
         outputs = model(
@@ -78,6 +139,24 @@ class GliZNetTrainer(Trainer):
             token_embedding_weight=token_embedding_weight,
         )
         loss = loss_dict["total"]
+
+        predictive = getattr(unwrapped, "predictive", None)
+        if (
+            predictive is not None
+            and predictive_inputs is None
+            and model.training
+            and not self._warned_missing_jepa
+        ):
+            logger.warning(
+                "Predictive branch attached but the training batch has no JEPA "
+                "fields; check text_feature_builders and the data collator."
+            )
+            self._warned_missing_jepa = True
+        if predictive is not None and predictive_inputs is not None:
+            jepa = predictive(unwrapped.backbone, **predictive_inputs)
+            loss = loss + jepa["total"]
+            if model.training:
+                self._record_jepa(jepa)
 
         if not return_outputs:
             return loss

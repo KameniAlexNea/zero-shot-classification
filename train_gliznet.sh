@@ -92,7 +92,7 @@ nohup accelerate launch -m train_gliznet.train \
     --eval_do_concat_batches False \
     \
     `# Performance Optimization` \
-    --gradient_checkpointing \
+    --activation_checkpointing \
     --dataloader_pin_memory \
     --dataloader_num_workers 4 \
     --dataloader_prefetch_factor 1 \

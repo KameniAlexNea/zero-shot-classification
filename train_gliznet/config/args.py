@@ -144,6 +144,17 @@ class ModelArgs:
         default=10_000,
         metadata={"help": "Max size of the extended dataset added for training"},
     )
+    max_train_samples: int = field(
+        default=0,
+        metadata={
+            "help": "Seeded random subset of the training set (0 = use all). "
+            "Runs with the same data_seed share the same subset."
+        },
+    )
+    max_eval_samples: int = field(
+        default=0,
+        metadata={"help": "Seeded random subset of the validation set (0 = all)."},
+    )
 
     # Tokenizer configuration
     use_fast_tokenizer: bool = field(
