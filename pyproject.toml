@@ -61,6 +61,7 @@ evaluate = [
     "matplotlib>=3.10.8",
     "pandas>=3.0.2",
     "peft>=0.19.1",
+    "python-dotenv>=1.2.2",
     "seaborn>=0.13.2",
     "tqdm>=4.66.0",
 ]
