@@ -173,6 +173,34 @@ How it works:
 See `train_gliznet/predictive/` for masking, the EMA target encoder, predictor,
 loss, collator, and trainer callback.
 
+### Boundary-Window Reconstruction
+
+An optional, training-only objective from ModernELECTRA §3.4. Every token that
+is neither padding nor special (text and label words) is reconstructed from only
+the two boundary hidden states of a window that strictly contains it:
+
+```bash
+python -m train_gliznet.train --window_enabled --window_loss_weight 0.003 ...
+```
+
+- **Window**: width `w` uniform over the feasible widths in [3, 12], left
+  boundary `l` uniform over `{i-w+2, ..., i-1}`, `r = l+w-1`, inside the real
+  tokens of the sequence.
+- **Representation**: `b_i = LN((1-α)·h_l + α·h_r)` with `α = (i-l)/(w-1)`,
+  from the final-layer states of the classification forward pass; the target's
+  own state is never used.
+- **Decoder**: FFN `d → 4d → d` (GELU), projected onto the backbone's own token
+  embeddings (tied, trained by this loss) plus a trainable vocabulary bias.
+- **Loss**: cross-entropy against the clean token, weighted by
+  `--window_loss_weight` (paper λ = 0.003); training steps only, so the eval
+  loss stays the classification loss. Logged as `window/loss`, `window/acc`,
+  `window/num_targets`.
+- Without an ELECTRA generator there is no generator LM transform before the
+  embeddings, and the bias starts at zero. It cannot be combined with the
+  `reconstruction` loss (label-token corruption). The head is not exported.
+
+See `train_gliznet/window/`.
+
 ## 📁 Repository Structure
 
 ```
@@ -188,6 +216,7 @@ train_gliznet/            # Training package (excluded from published distributi
 ├── data.py              # Data loading, tokenization and collation
 ├── augmentation/        # Text and label augmentations
 ├── predictive/          # Training-only JEPA branch (masking, EMA, predictor, losses)
+├── window/              # Training-only boundary-window reconstruction (ModernELECTRA §3.4)
 ├── config/              # Training arguments and extra dataset loaders
 ├── metrics.py           # Evaluation metrics
 └── trainer.py           # Custom Trainer with discriminative learning rates
