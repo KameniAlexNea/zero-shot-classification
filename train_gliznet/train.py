@@ -30,6 +30,7 @@ from train_gliznet.predictive import (
 )
 from train_gliznet.trainer import GliZNetTrainer
 from train_gliznet.training_config import GliZNetDataConfig
+from train_gliznet.window import WindowArgs
 
 os.environ["WANDB_PROJECT"] = os.getenv("WANDB_PROJECT", "gliznet")
 os.environ["WANDB_WATCH"] = "none"
@@ -138,11 +139,18 @@ def seed_everything(seed: int = 42):
 def main():
     logger.info(f"Starting GliZNet training process (PID: {os.getpid()})")
 
-    parser = HfArgumentParser((ModelArgs, TrainingArguments, PredictiveArgs))
-    args: tuple[ModelArgs, TrainingArguments, PredictiveArgs] = (
+    parser = HfArgumentParser(
+        (ModelArgs, TrainingArguments, PredictiveArgs, WindowArgs)
+    )
+    args: tuple[ModelArgs, TrainingArguments, PredictiveArgs, WindowArgs] = (
         parser.parse_args_into_dataclasses()
     )
-    model_args, training_args, predictive_args = args
+    model_args, training_args, predictive_args, window_args = args
+    if window_args.window_enabled and "reconstruction" in model_args.losses:
+        raise ValueError(
+            "--window_enabled replaces the 'reconstruction' loss (label-token "
+            "corruption); remove 'reconstruction' from --losses."
+        )
 
     # Set random seeds for reproducibility
     seed_everything(training_args.data_seed)
@@ -336,6 +344,19 @@ def main():
         )
         logger.info("Predictive JEPA branch enabled (training-only).")
 
+    window_module = window_args.build(
+        model,
+        special_token_ids=[
+            *tokenizer.tokenizer.all_special_ids,
+            tokenizer.lab_token_id,
+        ],
+    )
+    if window_module is not None:
+        logger.info(
+            "Boundary-window reconstruction enabled (training-only, "
+            f"lambda={window_args.window_loss_weight})."
+        )
+
     # One collator for train and eval: JEPA fields only exist in the train split
     # and collate_predictive_fields returns {} when they are absent.
     data_collator = GliZNetCollator(
@@ -346,6 +367,7 @@ def main():
         model=model,
         loss_fn=loss_fn,
         predictive=predictive_module,
+        window=window_module,
         processing_class=tokenizer.tokenizer,
         args=training_args,
         train_dataset=train_dataset,

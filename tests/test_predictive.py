@@ -475,7 +475,7 @@ class TestTrainerIntegration:
         assert {"jepa/pred", "jepa/cos", "jepa/target_std", "jepa/momentum"} <= set(
             logs
         )
-        assert trainer._jepa_log_count == 0
+        assert trainer._aux_log_counts == {}
         eval_logs = {"eval_loss": 1.0}
         trainer.log(eval_logs)
         assert not any(key.startswith("jepa/") for key in eval_logs)
