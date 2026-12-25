@@ -120,8 +120,6 @@ class GliZNetTrainer(Trainer):
         self, model, inputs, return_outputs=False, num_items_in_batch=None
     ):
         labels = inputs.pop("labels", None)
-        reconstruction_targets = inputs.pop("reconstruction_targets", None)
-        reconstruction_mask = inputs.pop("reconstruction_mask", None)
         predictive_inputs = pop_predictive_inputs(inputs)
         attention_mask = inputs["attention_mask"]
 
@@ -140,9 +138,6 @@ class GliZNetTrainer(Trainer):
                 "when constructing the trainer."
             )
 
-        embeddings = unwrapped.backbone.get_input_embeddings()
-        token_embedding_weight = embeddings.weight if embeddings is not None else None
-
         loss_dict = loss_fn(
             logits=outputs.logits,
             labels=labels,
@@ -150,11 +145,6 @@ class GliZNetTrainer(Trainer):
             label_ids=outputs.label_ids,
             label_embeddings=outputs.label_embeddings,
             text_embeddings=outputs.text_embeddings,
-            hidden_states=outputs.hidden_states,
-            attention_mask=attention_mask,
-            reconstruction_targets=reconstruction_targets,
-            reconstruction_mask=reconstruction_mask,
-            token_embedding_weight=token_embedding_weight,
         )
         loss = loss_dict["total"]
 
@@ -184,7 +174,9 @@ class GliZNetTrainer(Trainer):
                 hidden_states=outputs.hidden_states,
                 input_ids=inputs["input_ids"],
                 attention_mask=attention_mask,
-                token_embedding_weight=token_embedding_weight,
+                token_embedding_weight=(
+                    unwrapped.backbone.get_input_embeddings().weight
+                ),
             )
             loss = loss + win["total"]
             self._record_aux(

@@ -4,7 +4,7 @@ A trained checkpoint contains three things:
 
 * ``backbone.*``          — the pretrained encoder (~539 MiB for DeBERTa-v3-small)
 * ``aggregator.*``        — the GliZNet head: label enrichment + bilinear scoring (~16 MiB)
-* ``loss_fn.*``           — training-only modules, e.g. the reconstruction decoder (~18 MiB)
+* ``loss_fn.*``           — training-only loss modules
 
 Only the aggregator is GliZNet-specific and only it has to be shipped. The encoder
 is a stock HuggingFace model that can be rebuilt from its own repo, and the loss
