@@ -13,7 +13,10 @@
 # Generate timestamp for unique output directory
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 
-MODEL_PATH="microsoft/deberta-v3-small"
+# Continue from the best checkpoint of the focal + JEPA run. It has the same model
+# weights as final_model, plus the JEPA predictor and EMA encoder, which are restored.
+# Use microsoft/deberta-v3-small to train from scratch.
+MODEL_PATH="results/deberta_v3_small_jepa_20261225_100519/checkpoint-6000"
 
 # Use accelerate launch for DistributedDataParallel (DDP) — HuggingFace-native,
 # auto-detects GPUs, and ensures torch.autocast propagates correctly per process.
@@ -40,9 +43,10 @@ nohup accelerate launch -m train_gliznet.train \
     --enrich_labels \
     --save_only_model \
     \
-    `# Loss Configuration: focal is the single classification loss; JEPA is the` \
-    `# only auxiliary objective (no softmax/repulsion/alignment/window)` \
-    --losses focal \
+    `# Loss Configuration: softmax ranks true labels above false ones, focal` \
+    `# calibrates each label; JEPA is the only auxiliary objective` \
+    --losses softmax focal \
+    --supcon_loss_weight 1.0 \
     --focal_loss_weight 1.0 \
     --focal_gamma 1.85 \
     --scoring_method bilinear \
@@ -73,11 +77,11 @@ nohup accelerate launch -m train_gliznet.train \
     `# Training Arguments` \
     --run_name "gliznet_jepa_${TIMESTAMP}" \
     --output_dir "results/deberta_v3_small_jepa_${TIMESTAMP}" \
-    --num_train_epochs 2 \
+    --num_train_epochs 1 \
     --per_device_train_batch_size 64 \
     --per_device_eval_batch_size 128 \
     --gradient_accumulation_steps 10 \
-    --learning_rate 1e-5 \
+    --learning_rate 5e-6 \
     --warmup_steps 500 \
     --weight_decay 1e-3 \
     --lr_scheduler_type cosine \
@@ -86,9 +90,9 @@ nohup accelerate launch -m train_gliznet.train \
     `# Evaluation & Checkpointing` \
     --eval_strategy steps \
     --save_strategy steps \
-    --eval_steps 1000 \
-    --save_steps 1000 \
-    --save_total_limit 10 \
+    --eval_steps 250 \
+    --save_steps 250 \
+    --save_total_limit 3 \
     --load_best_model_at_end \
     --metric_for_best_model loss \
     --early_stopping_patience 3 \
@@ -106,7 +110,7 @@ nohup accelerate launch -m train_gliznet.train \
     --bf16 \
     \
     `# Logging & Monitoring` \
-    --logging_steps 500 \
+    --logging_steps 250 \
     --report_to wandb \
     --remove_unused_columns False \
     \
