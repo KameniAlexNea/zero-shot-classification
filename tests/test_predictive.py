@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from safetensors.torch import save_file
 from torch import nn
 
 from train_gliznet.predictive import (
@@ -327,6 +328,23 @@ class TestPredictiveModule:
         zero = module.zero_loss()
         zero.backward()
         assert all(p.grad is not None for p in module.predictor.parameters())
+
+    def test_load_checkpoint_restores_predictor_and_target(self, tmp_path):
+        trained = PredictiveModule(TinyBackbone(), _config())
+        weights = {f"predictive.{k}": v for k, v in trained.state_dict().items()}
+        weights["backbone.other"] = torch.zeros(2)
+        save_file(weights, tmp_path / "model.safetensors")
+
+        fresh = PredictiveModule(TinyBackbone(), _config())
+        assert fresh.load_checkpoint(str(tmp_path))
+        for key, value in trained.state_dict().items():
+            assert torch.equal(fresh.state_dict()[key], value)
+
+    def test_load_checkpoint_without_jepa_weights(self, tmp_path):
+        module = PredictiveModule(TinyBackbone(), _config())
+        assert not module.load_checkpoint("microsoft/deberta-v3-small")
+        save_file({"backbone.w": torch.zeros(2)}, tmp_path / "model.safetensors")
+        assert not module.load_checkpoint(str(tmp_path))
 
     def test_update_target_encoder_tracks_online(self):
         online = TinyBackbone()

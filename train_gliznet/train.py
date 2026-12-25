@@ -271,7 +271,11 @@ def build_trainer(
         predictive_module = PredictiveModule(
             online_backbone=model.backbone, config=predictive_config
         )
-        logger.info("Predictive JEPA branch enabled (training-only).")
+        restored = predictive_module.load_checkpoint(model_args.model_name)
+        logger.info(
+            "Predictive JEPA branch enabled (training-only), "
+            f"{'restored from checkpoint' if restored else 'new predictor'}."
+        )
 
     window_module = window_args.build(
         model,

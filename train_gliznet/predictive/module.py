@@ -1,7 +1,10 @@
 """Training-only JEPA module: EMA target encoder, predictor and loss."""
 
+import os
+
 import torch
 import torch.nn.functional as F
+from safetensors import safe_open
 from torch import nn
 
 from .config import PredictiveConfig
@@ -52,6 +55,28 @@ class PredictiveModule(nn.Module):
             online_backbone, momentum=config.target_momentum
         )
         self.predictor = TargetLatentPredictor(config)
+
+    def load_checkpoint(self, checkpoint_dir: str) -> bool:
+        """Restore the predictor and EMA encoder from a training checkpoint.
+
+        Returns ``False`` when there is nothing to restore: a hub model, or an
+        exported model, which carries no JEPA weights.
+        """
+        path = os.path.join(checkpoint_dir, "model.safetensors")
+        if not os.path.isfile(path):
+            return False
+        prefix = "predictive."
+        with safe_open(path, framework="pt") as weights:
+            names = weights.keys()
+            state = {
+                name.removeprefix(prefix): weights.get_tensor(name)
+                for name in names
+                if name.startswith(prefix)
+            }
+        if not state:
+            return False
+        self.load_state_dict(state)
+        return True
 
     def zero_loss(self, reference: torch.Tensor | None = None) -> torch.Tensor:
         """Differentiable zero that still touches trainable parameters.
