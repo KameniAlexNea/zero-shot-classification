@@ -16,6 +16,9 @@ logger = logging.get_logger(__name__)
 
 from train_gliznet.predictive import PredictiveEMACallback, pop_predictive_inputs
 
+TRAINING_ONLY_MODULES = ("predictive", "window")
+"""Submodules attached for training and left out of the exported classifier."""
+
 HEAD_LR_MULTIPLIER = 10.0
 """Head parameters get `lr * HEAD_LR_MULTIPLIER`."""
 
@@ -34,6 +37,7 @@ class GliZNetTrainer(Trainer):
         *args,
         loss_fn: torch.nn.Module | None = None,
         predictive: torch.nn.Module | None = None,
+        window: torch.nn.Module | None = None,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -47,9 +51,12 @@ class GliZNetTrainer(Trainer):
         if predictive is not None:
             self.model.add_module("predictive", predictive)
             self.add_callback(PredictiveEMACallback(predictive))
-        # Detached JEPA metrics summed over micro-batches since the last log.
-        self._jepa_log_sums: dict[str, torch.Tensor] = {}
-        self._jepa_log_count = 0
+        if window is not None:
+            self.model.add_module("window", window)
+        # Detached auxiliary metrics ("jepa/...", "window/...") summed over
+        # micro-batches since the last log, with a micro-batch count per prefix.
+        self._aux_log_sums: dict[str, torch.Tensor] = {}
+        self._aux_log_counts: dict[str, int] = {}
         self._warned_missing_jepa = False
 
     @property
@@ -60,50 +67,59 @@ class GliZNetTrainer(Trainer):
     def predictive(self) -> torch.nn.Module | None:
         return getattr(self.model, "predictive", None)
 
-    def save_inference_model(self, output_dir: str) -> None:
-        """Save the model without the training-only JEPA branch.
+    @property
+    def window(self) -> torch.nn.Module | None:
+        return getattr(self.model, "window", None)
 
-        Training checkpoints keep ``predictive`` (predictor + EMA target);
-        the exported classifier must not carry it.
+    def save_inference_model(self, output_dir: str) -> None:
+        """Save the model without the training-only branches.
+
+        Training checkpoints keep ``predictive`` (predictor + EMA target) and
+        ``window`` (reconstruction head); the exported classifier carries neither.
         """
         model = self.accelerator.unwrap_model(self.model)
-        predictive = model._modules.pop("predictive", None)
+        detached = {
+            name: model._modules.pop(name)
+            for name in TRAINING_ONLY_MODULES
+            if name in model._modules
+        }
         try:
             self.save_model(output_dir)
         finally:
-            if predictive is not None:
-                model.add_module("predictive", predictive)
+            for name, module in detached.items():
+                model.add_module(name, module)
+
+    def _record_aux(self, prefix: str, values: dict[str, torch.Tensor]) -> None:
+        for key, value in values.items():
+            name = f"{prefix}/{key}"
+            value = value.detach().float()
+            prev = self._aux_log_sums.get(name)
+            self._aux_log_sums[name] = value if prev is None else prev + value
+        self._aux_log_counts[prefix] = self._aux_log_counts.get(prefix, 0) + 1
 
     def _record_jepa(self, jepa: dict) -> None:
-        values = {
-            "pred": jepa["predictive"],
-            "total": jepa["total"],
-            **jepa.get("metrics", {}),
-        }
-        for key, value in values.items():
-            value = value.detach().float()
-            prev = self._jepa_log_sums.get(key)
-            self._jepa_log_sums[key] = value if prev is None else prev + value
-        self._jepa_log_count += 1
+        self._record_aux(
+            "jepa",
+            {"pred": jepa["predictive"], "total": jepa["total"], **jepa["metrics"]},
+        )
 
     def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
         # Only training logs carry "loss"; eval logs are left untouched.
-        if self._jepa_log_count and "loss" in logs:
-            for key, value in self._jepa_log_sums.items():
-                logs[f"jepa/{key}"] = round((value / self._jepa_log_count).item(), 6)
+        if self._aux_log_counts and "loss" in logs:
+            for name, value in self._aux_log_sums.items():
+                count = self._aux_log_counts[name.split("/", 1)[0]]
+                logs[name] = round((value / count).item(), 6)
             predictive = self.predictive
-            if predictive is not None:
+            if predictive is not None and "jepa" in self._aux_log_counts:
                 logs["jepa/momentum"] = predictive.target_encoder.momentum
-            self._jepa_log_sums = {}
-            self._jepa_log_count = 0
+            self._aux_log_sums = {}
+            self._aux_log_counts = {}
         super().log(logs, start_time)
 
     def compute_loss(
         self, model, inputs, return_outputs=False, num_items_in_batch=None
     ):
         labels = inputs.pop("labels", None)
-        reconstruction_targets = inputs.pop("reconstruction_targets", None)
-        reconstruction_mask = inputs.pop("reconstruction_mask", None)
         predictive_inputs = pop_predictive_inputs(inputs)
         attention_mask = inputs["attention_mask"]
 
@@ -122,9 +138,6 @@ class GliZNetTrainer(Trainer):
                 "when constructing the trainer."
             )
 
-        embeddings = unwrapped.backbone.get_input_embeddings()
-        token_embedding_weight = embeddings.weight if embeddings is not None else None
-
         loss_dict = loss_fn(
             logits=outputs.logits,
             labels=labels,
@@ -132,11 +145,6 @@ class GliZNetTrainer(Trainer):
             label_ids=outputs.label_ids,
             label_embeddings=outputs.label_embeddings,
             text_embeddings=outputs.text_embeddings,
-            hidden_states=outputs.hidden_states,
-            attention_mask=attention_mask,
-            reconstruction_targets=reconstruction_targets,
-            reconstruction_mask=reconstruction_mask,
-            token_embedding_weight=token_embedding_weight,
         )
         loss = loss_dict["total"]
 
@@ -157,6 +165,24 @@ class GliZNetTrainer(Trainer):
             loss = loss + jepa["total"]
             if model.training:
                 self._record_jepa(jepa)
+
+        # Boundary-window reconstruction is a training signal only: eval loss
+        # stays the classification loss.
+        window = getattr(unwrapped, "window", None)
+        if window is not None and model.training:
+            win = window(
+                hidden_states=outputs.hidden_states,
+                input_ids=inputs["input_ids"],
+                attention_mask=attention_mask,
+                token_embedding_weight=(
+                    unwrapped.backbone.get_input_embeddings().weight
+                ),
+            )
+            loss = loss + win["total"]
+            self._record_aux(
+                "window",
+                {"loss": win["window"], "total": win["total"], **win["metrics"]},
+            )
 
         if not return_outputs:
             return loss
