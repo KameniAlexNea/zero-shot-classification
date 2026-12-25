@@ -41,7 +41,7 @@ nohup accelerate launch -m train_gliznet.train \
     --save_only_model \
     \
     `# Loss Configuration: focal is the single classification loss; JEPA is the` \
-    `# only auxiliary objective (no softmax/repulsion/alignment/reconstruction)` \
+    `# only auxiliary objective (no softmax/repulsion/alignment/window)` \
     --losses focal \
     --focal_loss_weight 1.0 \
     --focal_gamma 1.85 \

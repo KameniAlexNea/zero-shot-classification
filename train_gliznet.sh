@@ -16,10 +16,8 @@ MODEL_PATH="microsoft/deberta-v3-small"
 # Use accelerate launch for DistributedDataParallel (DDP) — HuggingFace-native,
 # auto-detects GPUs, and ensures torch.autocast propagates correctly per process.
 
-# Boundary-window label reconstruction (ModernELECTRA-style, training-only
-# decoder head) is enabled by default with the paper's λ = 0.003.
-# To disable it: remove `reconstruction` from --losses and set
-# --label_reconstruction_weight 0.0.
+# Boundary-window reconstruction (ModernELECTRA §3.4, training-only head) is
+# enabled with the paper's λ = 0.003. To disable it, drop --window_enabled.
 #
 # Gradient checkpointing is enabled below and is required on small GPUs.
 # DeBERTa-v2's disentangled attention materialises (B, heads, L, L) tensors,
@@ -41,12 +39,10 @@ nohup accelerate launch -m train_gliznet.train \
     --label_repulsion_weight 0.4 \
     --supcon_margin 0.25 \
     --scoring_method bilinear \
-    --losses softmax repulsion focal alignment reconstruction \
+    --losses softmax repulsion focal alignment \
     --alignment_loss_weight 0.2 \
-    --label_reconstruction_weight 0.003 \
-    --reconstruction_corruption_rate 0.3 \
-    --reconstruction_max_targets 256 \
-    --reconstruction_chunk_size 256 \
+    --window_enabled \
+    --window_loss_weight 0.003 \
     \
     `# Data Configuration` \
     --dataset_path alexneakameni/ZSHOT-HARDSET-v2 \
