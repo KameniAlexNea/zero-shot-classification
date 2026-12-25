@@ -136,89 +136,55 @@ def seed_everything(seed: int = 42):
     torch.backends.cudnn.benchmark = True
 
 
-def main():
-    logger.info(f"Starting GliZNet training process (PID: {os.getpid()})")
+ArgsTuple = tuple[ModelArgs, TrainingArguments, PredictiveArgs, WindowArgs]
 
+
+def parse_args() -> ArgsTuple:
+    """Parse and validate the command-line arguments."""
     parser = HfArgumentParser(
         (ModelArgs, TrainingArguments, PredictiveArgs, WindowArgs)
     )
-    args: tuple[ModelArgs, TrainingArguments, PredictiveArgs, WindowArgs] = (
+    model_args, training_args, predictive_args, window_args = (
         parser.parse_args_into_dataclasses()
     )
-    model_args, training_args, predictive_args, window_args = args
     if window_args.window_enabled and "reconstruction" in model_args.losses:
         raise ValueError(
             "--window_enabled replaces the 'reconstruction' loss (label-token "
             "corruption); remove 'reconstruction' from --losses."
         )
+    return model_args, training_args, predictive_args, window_args
 
-    # Set random seeds for reproducibility
-    seed_everything(training_args.data_seed)
-    logger.info(f"Set random seed to {training_args.data_seed}")
 
-    # Set device
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    logger.info(f"Using device: {device}")
-
-    # Validate configuration
-    logger.info("Validating configuration...")
-    logger.info(f"Model: {model_args.model_name}")
-    logger.info(f"Label separator token: {model_args.lab_cls_token}")
-    logger.info(f"Max sequence length: {model_args.model_max_length}")
-
-    # Initialize model and tokenizer
-    logger.info(f"Initializing model and tokenizer from {model_args.model_name}...")
-    model, tokenizer = create_model_tokenizer(model_args)
-
-    logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
-    logger.info(f"Model parameters: {model.num_parameters():,}")
-
-    predictive_config = predictive_args.to_config(
-        hidden_size=model.config.backbone_config.hidden_size
-    )
-    resolve_predictive_loss_conflict(model_args, predictive_config is not None)
-    if predictive_config is not None:
-        logger.info(f"Predictive JEPA config: {predictive_config}")
-
-    # Create data configuration
-    data_config = GliZNetDataConfig(
-        max_labels=model_args.max_labels,
-        shuffle_labels=model_args.shuffle_labels,
-        min_label_length=model_args.min_label_length,
-    )
-    logger.info(f"Data config: {data_config}")
-
-    # Load datasets
+def load_splits(
+    model_args: ModelArgs, training_args: TrainingArguments, min_label_length: int
+) -> tuple[datasets.Dataset, datasets.Dataset, datasets.Dataset]:
+    """Load the train, validation and final benchmark (test) splits."""
     logger.info(f"Loading dataset from {model_args.dataset_path}...")
     # Final benchmark evaluation set
-    testing_data = load_dataset(
+    test_data = load_dataset(
         path="alexneakameni/eval-zero-shot-classification",
         split="test",
-        min_label_length=data_config.min_label_length,
+        min_label_length=min_label_length,
     )
-
     # Validation: ZSHOT-HARDSET-v2 test split
     val_data = load_dataset(
         path="alexneakameni/ZSHOT-HARDSET-v2",
         name=model_args.dataset_name,
         split="test",
-        min_label_length=data_config.min_label_length,
+        min_label_length=min_label_length,
     )
-
-    # Training: ZSHOT-HARDSET-v2 train split + optional additional datasets
-    train_data_base = load_dataset(
-        path=model_args.dataset_path,
-        name=model_args.dataset_name,
-        split="train",
-        min_label_length=data_config.min_label_length,
+    # Training: train + train_fixed splits + optional additional datasets
+    train_data = datasets.concatenate_datasets(
+        [
+            load_dataset(
+                path=model_args.dataset_path,
+                name=model_args.dataset_name,
+                split=split,
+                min_label_length=min_label_length,
+            )
+            for split in ("train", "train_fixed")
+        ]
     )
-    train_data_fixed = load_dataset(
-        path=model_args.dataset_path,
-        name=model_args.dataset_name,
-        split="train_fixed",
-        min_label_length=data_config.min_label_length,
-    )
-    train_data = datasets.concatenate_datasets([train_data_base, train_data_fixed])
     # shuffle() returns a new dataset; the result must be kept.
     train_data = train_data.shuffle(
         seed=training_args.data_seed, writer_batch_size=50000
@@ -234,38 +200,48 @@ def main():
         train_data = add_additional_ds(
             train_data, model_args.max_extended_ds_size, training_args.data_seed
         )
-    added_size = len(train_data) - size_before
-
     logger.info(
-        f"Dataset loaded - Train: {len(train_data)} with {added_size} added, Val: {len(val_data)}, Test: {len(testing_data)}"
+        f"Dataset loaded - Train: {len(train_data)} with "
+        f"{len(train_data) - size_before} added, Val: {len(val_data)}, "
+        f"Test: {len(test_data)}"
     )
+    return train_data, val_data, test_data
 
-    # Create datasets. Label corruption for boundary-window reconstruction is
-    # applied in add_tokenized_function for the training split only.
-    logger.info("Tokenizing datasets...")
 
-    reconstruction_enabled = (
+def label_reconstruction_enabled(model_args: ModelArgs, tokenizer) -> bool:
+    """Whether the legacy label-corruption reconstruction loss is active."""
+    enabled = (
         "reconstruction" in model_args.losses
         and model_args.label_reconstruction_weight > 0
     )
-    if reconstruction_enabled:
-        if tokenizer.mask_token_id is None:
-            raise ValueError(
-                "Label reconstruction requires a tokenizer with a mask token."
-            )
-        if model_args.reconstruction_corruption_rate <= 0:
-            raise ValueError(
-                "Set reconstruction_corruption_rate > 0 to enable label "
-                "reconstruction masking."
-            )
+    if enabled and tokenizer.mask_token_id is None:
+        raise ValueError("Label reconstruction requires a tokenizer with a mask token.")
+    if enabled and model_args.reconstruction_corruption_rate <= 0:
+        raise ValueError(
+            "Set reconstruction_corruption_rate > 0 to enable label "
+            "reconstruction masking."
+        )
+    return enabled
 
-    # Load text augmentation pipeline if enabled
+
+def build_datasets(
+    model_args: ModelArgs,
+    training_args: TrainingArguments,
+    tokenizer,
+    data_config: GliZNetDataConfig,
+    predictive_config,
+):
+    """Tokenize the splits; augmentation and JEPA fields apply to train only."""
+    train_data, val_data, test_data = load_splits(
+        model_args, training_args, data_config.min_label_length
+    )
+    logger.info("Tokenizing datasets...")
+    reconstruction = label_reconstruction_enabled(model_args, tokenizer)
+
     aug_pipeline = None
     if model_args.text_augmentation:
         aug_pipeline = load_augmentation_pipeline(model_args.augmentation_config)
         logger.info(f"Text augmentation enabled: {aug_pipeline!r}")
-
-    # Load label augmentation pipeline from config
     train_label_pipeline = load_label_augmentation_pipeline(
         config_path=model_args.augmentation_config,
         max_labels=data_config.max_labels,
@@ -280,7 +256,7 @@ def main():
         as_transform=True,
         augmentation_pipeline=aug_pipeline,
         label_augmentation_pipeline=train_label_pipeline,
-        mask_token_id=(tokenizer.mask_token_id if reconstruction_enabled else None),
+        mask_token_id=(tokenizer.mask_token_id if reconstruction else None),
         reconstruction_corruption_rate=model_args.reconstruction_corruption_rate,
         vocab_size=len(tokenizer.tokenizer),
         text_feature_builders=(
@@ -289,37 +265,33 @@ def main():
             else []
         ),
     )
-
-    val_dataset = add_tokenized_function(
-        hf_dataset=val_data,
-        tokenizer=tokenizer,
-        shuffle_labels=False,  # Don't shuffle validation labels
-        max_labels=data_config.max_labels,
-        as_transform=True,
-    )
-
-    testing_dataset = add_tokenized_function(
-        hf_dataset=testing_data,
-        tokenizer=tokenizer,
-        shuffle_labels=False,  # Don't shuffle test labels
-        max_labels=data_config.max_labels,
-        as_transform=True,
+    # Validation and test: no augmentation, labels kept in order.
+    val_dataset, test_dataset = (
+        add_tokenized_function(
+            hf_dataset=data,
+            tokenizer=tokenizer,
+            shuffle_labels=False,
+            max_labels=data_config.max_labels,
+            as_transform=True,
+        )
+        for data in (val_data, test_data)
     )
     logger.info("Datasets tokenized successfully")
+    return train_dataset, val_dataset, test_dataset
 
-    # Log model configuration
-    logger.info(f"Model initialized - Parameters: {model.num_parameters():,}")
-    logger.info(f"Model config: {model.config}")
 
-    # Create output directory
-    os.makedirs(training_args.output_dir, exist_ok=True)
-    logger.info(f"Output directory: {training_args.output_dir}")
-
-    # Configure metrics computation
-    metrics = compute_metrics
-
-    # Initialize trainer
-    logger.info("Initializing Trainer...")
+def build_trainer(
+    model,
+    tokenizer,
+    model_args: ModelArgs,
+    training_args: TrainingArguments,
+    predictive_config,
+    window_args: WindowArgs,
+    train_dataset,
+    val_dataset,
+) -> GliZNetTrainer:
+    """Assemble the loss, training-only branches, collator and trainer."""
+    hidden_size = model.config.backbone_config.hidden_size
     callbacks = []
     if model_args.early_stopping_patience > 0:
         callbacks.append(
@@ -331,10 +303,7 @@ def main():
             f"Early stopping enabled with patience={model_args.early_stopping_patience}"
         )
 
-    loss_config = GliZNetLossConfig.from_args(
-        model_args, hidden_size=model.config.backbone_config.hidden_size
-    )
-    loss_fn = GliZNetLoss.from_config(loss_config)
+    loss_config = GliZNetLossConfig.from_args(model_args, hidden_size=hidden_size)
     logger.info(f"Loss config: {loss_config}")
 
     predictive_module = None
@@ -362,10 +331,9 @@ def main():
     data_collator = GliZNetCollator(
         [collate_predictive_fields] if predictive_config is not None else []
     )
-
-    trainer = GliZNetTrainer(
+    return GliZNetTrainer(
         model=model,
-        loss_fn=loss_fn,
+        loss_fn=GliZNetLoss.from_config(loss_config),
         predictive=predictive_module,
         window=window_module,
         processing_class=tokenizer.tokenizer,
@@ -374,17 +342,21 @@ def main():
         eval_dataset=val_dataset,
         data_collator=data_collator,
         callbacks=callbacks,
-        compute_metrics=metrics,
+        compute_metrics=compute_metrics,
     )
 
-    # Start training
+
+def train_evaluate_save(
+    trainer: GliZNetTrainer, tokenizer, test_dataset, output_dir: str
+) -> None:
+    """Train, evaluate on the benchmark and export the inference model."""
+    args = trainer.args
     logger.info("=" * 60)
     logger.info("Starting training...")
-    logger.info(f"Total epochs: {training_args.num_train_epochs}")
-    logger.info(f"Batch size per device: {training_args.per_device_train_batch_size}")
-    logger.info(f"Learning rate: {training_args.learning_rate}")
+    logger.info(f"Total epochs: {args.num_train_epochs}")
+    logger.info(f"Batch size per device: {args.per_device_train_batch_size}")
+    logger.info(f"Learning rate: {args.learning_rate}")
     logger.info("=" * 60)
-
     try:
         trainer.train()
         logger.info("✓ Training completed successfully")
@@ -392,19 +364,62 @@ def main():
         logger.error(f"✗ Training failed: {e}")
         raise
 
-    # Evaluate on test set
     logger.info("Evaluating on test set...")
-    test_results = trainer.evaluate(testing_dataset, metric_key_prefix="test")
+    test_results = trainer.evaluate(test_dataset, metric_key_prefix="test")
     logger.info(f"Test results: {test_results}")
-    logger.info("✓ Evaluation complete")
 
-    # Save final model
-    final_model_path = os.path.join(training_args.output_dir, "final_model")
+    final_model_path = os.path.join(output_dir, "final_model")
     logger.info(f"Saving final model to {final_model_path}...")
     os.makedirs(final_model_path, exist_ok=True)
     trainer.save_inference_model(final_model_path)
     tokenizer.save_pretrained(final_model_path)
     logger.info("✓ Model and tokenizer saved successfully")
+
+
+def main():
+    logger.info(f"Starting GliZNet training process (PID: {os.getpid()})")
+    model_args, training_args, predictive_args, window_args = parse_args()
+    seed_everything(training_args.data_seed)
+    logger.info(
+        f"Seed {training_args.data_seed} | device "
+        f"{'cuda' if torch.cuda.is_available() else 'cpu'} | model "
+        f"{model_args.model_name} | max length {model_args.model_max_length}"
+    )
+
+    model, tokenizer = create_model_tokenizer(model_args)
+    logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
+    logger.info(f"Model parameters: {model.num_parameters():,}")
+
+    predictive_config = predictive_args.to_config(
+        hidden_size=model.config.backbone_config.hidden_size
+    )
+    resolve_predictive_loss_conflict(model_args, predictive_config is not None)
+    if predictive_config is not None:
+        logger.info(f"Predictive JEPA config: {predictive_config}")
+
+    data_config = GliZNetDataConfig(
+        max_labels=model_args.max_labels,
+        shuffle_labels=model_args.shuffle_labels,
+        min_label_length=model_args.min_label_length,
+    )
+    logger.info(f"Data config: {data_config}")
+    train_dataset, val_dataset, test_dataset = build_datasets(
+        model_args, training_args, tokenizer, data_config, predictive_config
+    )
+
+    os.makedirs(training_args.output_dir, exist_ok=True)
+    logger.info(f"Output directory: {training_args.output_dir}")
+    trainer = build_trainer(
+        model,
+        tokenizer,
+        model_args,
+        training_args,
+        predictive_config,
+        window_args,
+        train_dataset,
+        val_dataset,
+    )
+    train_evaluate_save(trainer, tokenizer, test_dataset, training_args.output_dir)
 
 
 if __name__ == "__main__":
