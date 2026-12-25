@@ -181,6 +181,9 @@ the two boundary hidden states of a window that strictly contains it:
 
 ```bash
 python -m train_gliznet.train --window_enabled --window_loss_weight 0.003 ...
+
+# Or use the ready-to-run multi-GPU script
+bash train_gliznet_window.sh
 ```
 
 - **Window**: width `w` uniform over the feasible widths in [3, 12], left
@@ -196,8 +199,7 @@ python -m train_gliznet.train --window_enabled --window_loss_weight 0.003 ...
   loss stays the classification loss. Logged as `window/loss`, `window/acc`,
   `window/num_targets`.
 - Without an ELECTRA generator there is no generator LM transform before the
-  embeddings, and the bias starts at zero. It cannot be combined with the
-  `reconstruction` loss (label-token corruption). The head is not exported.
+  embeddings, and the bias starts at zero. The head is not exported.
 
 See `train_gliznet/window/`.
 
@@ -212,7 +214,7 @@ gliznet/                  # Model, tokenizer and inference package
 
 train_gliznet/            # Training package (excluded from published distribution)
 ├── train.py             # Training entrypoint (`python -m train_gliznet.train`)
-├── losses.py            # Training loss modules
+├── losses/              # Training losses: one module per loss, combined in loss.py
 ├── data.py              # Data loading, tokenization and collation
 ├── augmentation/        # Text and label augmentations
 ├── predictive/          # Training-only JEPA branch (masking, EMA, predictor, losses)
@@ -223,6 +225,7 @@ train_gliznet/            # Training package (excluded from published distributi
 
 train_gliznet.sh          # Multi-GPU training script
 train_gliznet_jepa.sh     # Multi-GPU training script with the JEPA branch enabled
+train_gliznet_window.sh   # Multi-GPU training script with boundary-window reconstruction enabled
 ```
 
 ## 🔧 Configuration
@@ -242,26 +245,25 @@ Training losses are configured separately in the training package, either via
 `train_gliznet/config/args.py` CLI flags or directly with `GliZNetLossConfig`:
 
 ```python
-from train_gliznet.losses import GliZNetLossConfig
+from train_gliznet.losses import (
+    AlignmentLossConfig,
+    FocalLossConfig,
+    GliZNetLossConfig,
+    RepulsionLossConfig,
+    SoftmaxLossConfig,
+)
 
+# Each loss has its own config class; losses=["focal", ...] uses the defaults.
 loss_config = GliZNetLossConfig(
-    hidden_size=768,                 # Backbone hidden size
-    losses=["softmax", "repulsion", "focal", "alignment", "reconstruction"],
-    supcon_loss_weight=0.8,          # One-vs-negatives softmax
-    focal_loss_weight=1.2,           # Scenario-adaptive focal
-    label_repulsion_weight=0.4,      # VICReg-style label decorrelation
-    alignment_loss_weight=0.2,       # Cosine alignment regularization
-    label_reconstruction_weight=0.003,  # Boundary-window label reconstruction (paper λ)
-    reconstruction_max_targets=256,     # Bounds the V x M projection memory
-    reconstruction_chunk_size=256,      # Rows projected per chunk
-    supcon_margin=0.25,              # Additive margin for softmax
-    focal_gamma=1.85,                # Focal loss gamma
+    hidden_size=768,  # Backbone hidden size
+    losses={
+        "softmax": SoftmaxLossConfig(weight=0.8, margin=0.25),  # One-vs-negatives
+        "repulsion": RepulsionLossConfig(weight=0.4),  # VICReg-style decorrelation
+        "focal": FocalLossConfig(weight=1.2, gamma=1.85),  # Scenario-adaptive focal
+        "alignment": AlignmentLossConfig(weight=0.2),  # Cosine alignment
+    },
 )
 ```
-
-Label reconstruction also requires a mask-token-capable tokenizer and a positive
-corruption rate (`--reconstruction_corruption_rate`, e.g. `0.3` for 80/10/10
-label-token corruption).
 
 ## 🤝 Citation
 
