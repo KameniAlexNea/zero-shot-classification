@@ -1,6 +1,7 @@
 """Collation and dataset transforms for predictive JEPA examples."""
 
 import torch
+from datasets import Dataset
 
 from .config import PredictiveConfig
 from .masking import PREDICTIVE_KEYS, build_predictive_example
@@ -92,7 +93,7 @@ def collate_predictive_fields(batch) -> dict[str, torch.Tensor]:
 
 
 def add_predictive_tokenization(
-    hf_dataset,
+    hf_dataset: Dataset,
     tokenizer,
     config: PredictiveConfig,
     text_column: str = "text",

@@ -40,15 +40,12 @@ nohup accelerate launch -m train_gliznet.train \
     --enrich_labels \
     --save_only_model \
     \
-    `# Loss Configuration (classification only; reconstruction is replaced by JEPA)` \
-    --focal_loss_weight 1.2 \
+    `# Loss Configuration: focal is the single classification loss; JEPA is the` \
+    `# only auxiliary objective (no softmax/repulsion/alignment/reconstruction)` \
+    --losses focal \
+    --focal_loss_weight 1.0 \
     --focal_gamma 1.85 \
-    --supcon_loss_weight 0.8 \
-    --label_repulsion_weight 0.4 \
-    --supcon_margin 0.25 \
     --scoring_method bilinear \
-    --losses softmax repulsion focal alignment \
-    --alignment_loss_weight 0.2 \
     \
     `# Predictive JEPA Branch (training-only)` \
     --jepa_enabled \
@@ -77,8 +74,8 @@ nohup accelerate launch -m train_gliznet.train \
     --run_name "gliznet_jepa_${TIMESTAMP}" \
     --output_dir "results/deberta_v3_small_jepa_${TIMESTAMP}" \
     --num_train_epochs 2 \
-    --per_device_train_batch_size 16 \
-    --per_device_eval_batch_size 16 \
+    --per_device_train_batch_size 64 \
+    --per_device_eval_batch_size 128 \
     --gradient_accumulation_steps 10 \
     --learning_rate 1e-5 \
     --warmup_steps 500 \
